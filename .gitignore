@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+*.dSYM/
+*.o
+build/
+tmp/
+*.tmp
+data/raw/*.tmp
+results/tmp_*

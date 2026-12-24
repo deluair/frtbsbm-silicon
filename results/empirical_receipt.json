@@ -1,0 +1,721 @@
+{
+  "generated_utc": "2026-12-24T15:55:52Z",
+  "market_snapshot": {
+    "as_of_date": "2026-12-23",
+    "yields_pct": {
+      "0.25": 4.45,
+      "0.5": 4.65,
+      "1.0": 4.74,
+      "2.0": 4.85,
+      "3.0": 4.85,
+      "5.0": 4.86,
+      "10.0": 5.02,
+      "30.0": 5.41
+    },
+    "ig_oas_pct": 0.97,
+    "hy_oas_pct": 3.58,
+    "eurusd": 1.0693,
+    "usdjpy": 161.67,
+    "gbpusd": 1.2787,
+    "sp500": 7378.44,
+    "vix_pct": 15.68,
+    "wti_usd": 86.64
+  },
+  "dealers_q3_2026": [
+    {
+      "cert": 628,
+      "name": "JPMORGAN CHASE BANK NA",
+      "repdte": "20260930",
+      "trade_m": 685535.0,
+      "tradel_m": 183602.0,
+      "trfor_m": 535426.0,
+      "obsdir_m": 71836947.0,
+      "rbct1_m": 296414.0,
+      "asset_m": 4174631.0,
+      "sbm_low_m": 26009.743,
+      "sbm_med_m": 27189.659,
+      "sbm_high_m": 28276.119,
+      "sbm_port_m": 28276.119,
+      "sbm_rc_max_m": 28611.197,
+      "delta_bind_m": 25537.117,
+      "vega_bind_m": 2083.541,
+      "curv_bind_m": 655.461,
+      "rrao_m": 193.96,
+      "total_sa_m": 28470.079,
+      "sa_pct_tier1": 9.605,
+      "binding_scenario": "High",
+      "risk_classes": {
+        "GIRR": {
+          "delta_m": 4596.504,
+          "vega_m": 1417.565,
+          "curv_m": 67.493,
+          "total_m": 6081.563
+        },
+        "CSR": {
+          "delta_m": 5098.981,
+          "vega_m": 119.338,
+          "curv_m": 190.182,
+          "total_m": 5408.501
+        },
+        "Equity": {
+          "delta_m": 10298.042,
+          "vega_m": 137.153,
+          "curv_m": 252.326,
+          "total_m": 10687.521
+        },
+        "Commodity": {
+          "delta_m": 2411.225,
+          "vega_m": 281.966,
+          "curv_m": 79.437,
+          "total_m": 2772.628
+        },
+        "FX": {
+          "delta_m": 3132.365,
+          "vega_m": 127.519,
+          "curv_m": 66.023,
+          "total_m": 3325.906
+        }
+      }
+    },
+    {
+      "cert": 7213,
+      "name": "CITIBANK NATIONAL ASSN",
+      "repdte": "20260930",
+      "trade_m": 206601.0,
+      "tradel_m": 58204.0,
+      "trfor_m": 162457.0,
+      "obsdir_m": 58100995.0,
+      "rbct1_m": 153678.0,
+      "asset_m": 2018870.0,
+      "sbm_low_m": 7774.947,
+      "sbm_med_m": 8126.554,
+      "sbm_high_m": 8450.314,
+      "sbm_port_m": 8450.314,
+      "sbm_rc_max_m": 8549.727,
+      "delta_bind_m": 7578.448,
+      "vega_bind_m": 663.222,
+      "curv_bind_m": 208.643,
+      "rrao_m": 156.873,
+      "total_sa_m": 8607.186,
+      "sa_pct_tier1": 5.601,
+      "binding_scenario": "High",
+      "risk_classes": {
+        "GIRR": {
+          "delta_m": 1364.068,
+          "vega_m": 451.232,
+          "curv_m": 21.484,
+          "total_m": 1836.785
+        },
+        "CSR": {
+          "delta_m": 1513.184,
+          "vega_m": 37.987,
+          "curv_m": 60.538,
+          "total_m": 1611.709
+        },
+        "Equity": {
+          "delta_m": 3056.068,
+          "vega_m": 43.658,
+          "curv_m": 80.319,
+          "total_m": 3180.045
+        },
+        "Commodity": {
+          "delta_m": 715.56,
+          "vega_m": 89.754,
+          "curv_m": 25.286,
+          "total_m": 830.6
+        },
+        "FX": {
+          "delta_m": 929.567,
+          "vega_m": 40.591,
+          "curv_m": 21.016,
+          "total_m": 991.174
+        }
+      }
+    },
+    {
+      "cert": 33124,
+      "name": "GOLDMAN SACHS BANK USA",
+      "repdte": "20260930",
+      "trade_m": 157682.0,
+      "tradel_m": 55327.0,
+      "trfor_m": 68525.0,
+      "obsdir_m": 65417478.0,
+      "rbct1_m": 54537.0,
+      "asset_m": 789723.0,
+      "sbm_low_m": 5386.115,
+      "sbm_med_m": 5617.537,
+      "sbm_high_m": 5831.638,
+      "sbm_port_m": 5831.638,
+      "sbm_rc_max_m": 5896.061,
+      "delta_bind_m": 5212.724,
+      "vega_bind_m": 474.13,
+      "curv_bind_m": 144.785,
+      "rrao_m": 176.627,
+      "total_sa_m": 6008.266,
+      "sa_pct_tier1": 11.017,
+      "binding_scenario": "High",
+      "risk_classes": {
+        "GIRR": {
+          "delta_m": 1001.556,
+          "vega_m": 332.053,
+          "curv_m": 16.717,
+          "total_m": 1350.325
+        },
+        "CSR": {
+          "delta_m": 1065.63,
+          "vega_m": 26.752,
+          "curv_m": 42.633,
+          "total_m": 1135.015
+        },
+        "Equity": {
+          "delta_m": 2152.177,
+          "vega_m": 30.745,
+          "curv_m": 56.563,
+          "total_m": 2239.485
+        },
+        "Commodity": {
+          "delta_m": 503.919,
+          "vega_m": 63.207,
+          "curv_m": 17.807,
+          "total_m": 584.934
+        },
+        "FX": {
+          "delta_m": 489.441,
+          "vega_m": 21.372,
+          "curv_m": 11.065,
+          "total_m": 521.879
+        }
+      }
+    },
+    {
+      "cert": 3510,
+      "name": "BANK OF AMERICA NA",
+      "repdte": "20260930",
+      "trade_m": 137677.0,
+      "tradel_m": 44862.0,
+      "trfor_m": 36405.0,
+      "obsdir_m": 29360982.0,
+      "rbct1_m": 183952.0,
+      "asset_m": 2657391.0,
+      "sbm_low_m": 4813.352,
+      "sbm_med_m": 5012.054,
+      "sbm_high_m": 5196.153,
+      "sbm_port_m": 5196.153,
+      "sbm_rc_max_m": 5251.396,
+      "delta_bind_m": 4634.82,
+      "vega_bind_m": 431.948,
+      "curv_bind_m": 129.386,
+      "rrao_m": 79.275,
+      "total_sa_m": 5275.428,
+      "sa_pct_tier1": 2.868,
+      "binding_scenario": "High",
+      "risk_classes": {
+        "GIRR": {
+          "delta_m": 926.62,
+          "vega_m": 307.637,
+          "curv_m": 15.988,
+          "total_m": 1250.244
+        },
+        "CSR": {
+          "delta_m": 958.64,
+          "vega_m": 24.066,
+          "curv_m": 38.352,
+          "total_m": 1021.058
+        },
+        "Equity": {
+          "delta_m": 1936.096,
+          "vega_m": 27.658,
+          "curv_m": 50.884,
+          "total_m": 2014.639
+        },
+        "Commodity": {
+          "delta_m": 453.326,
+          "vega_m": 56.861,
+          "curv_m": 16.019,
+          "total_m": 526.206
+        },
+        "FX": {
+          "delta_m": 360.138,
+          "vega_m": 15.726,
+          "curv_m": 8.142,
+          "total_m": 384.006
+        }
+      }
+    },
+    {
+      "cert": 3511,
+      "name": "WELLS FARGO BANK NA",
+      "repdte": "20260930",
+      "trade_m": 94346.0,
+      "tradel_m": 34117.0,
+      "trfor_m": 2111.0,
+      "obsdir_m": 19027978.0,
+      "rbct1_m": 143443.0,
+      "asset_m": 1914653.0,
+      "sbm_low_m": 3148.097,
+      "sbm_med_m": 3274.083,
+      "sbm_high_m": 3390.843,
+      "sbm_port_m": 3390.843,
+      "sbm_rc_max_m": 3425.91,
+      "delta_bind_m": 3019.835,
+      "vega_bind_m": 286.415,
+      "curv_bind_m": 84.593,
+      "rrao_m": 51.376,
+      "total_sa_m": 3442.218,
+      "sa_pct_tier1": 2.4,
+      "binding_scenario": "High",
+      "risk_classes": {
+        "GIRR": {
+          "delta_m": 620.949,
+          "vega_m": 206.355,
+          "curv_m": 10.952,
+          "total_m": 838.256
+        },
+        "CSR": {
+          "delta_m": 629.306,
+          "vega_m": 15.798,
+          "curv_m": 25.177,
+          "total_m": 670.281
+        },
+        "Equity": {
+          "delta_m": 1270.964,
+          "vega_m": 18.157,
+          "curv_m": 33.403,
+          "total_m": 1322.524
+        },
+        "Commodity": {
+          "delta_m": 297.589,
+          "vega_m": 37.327,
+          "curv_m": 10.516,
+          "total_m": 345.432
+        },
+        "FX": {
+          "delta_m": 201.027,
+          "vega_m": 8.778,
+          "curv_m": 4.545,
+          "total_m": 214.35
+        }
+      }
+    },
+    {
+      "cert": 32992,
+      "name": "MORGAN STANLEY BANK NA",
+      "repdte": "20260930",
+      "trade_m": 87296.0,
+      "tradel_m": 33127.0,
+      "trfor_m": 39506.0,
+      "obsdir_m": 63677848.0,
+      "rbct1_m": 42118.0,
+      "asset_m": 430132.0,
+      "sbm_low_m": 2880.821,
+      "sbm_med_m": 3005.065,
+      "sbm_high_m": 3119.987,
+      "sbm_port_m": 3119.987,
+      "sbm_rc_max_m": 3154.587,
+      "delta_bind_m": 2789.45,
+      "vega_bind_m": 253.1,
+      "curv_bind_m": 77.437,
+      "rrao_m": 171.93,
+      "total_sa_m": 3291.917,
+      "sa_pct_tier1": 7.816,
+      "binding_scenario": "High",
+      "risk_classes": {
+        "GIRR": {
+          "delta_m": 533.798,
+          "vega_m": 176.949,
+          "curv_m": 8.878,
+          "total_m": 719.626
+        },
+        "CSR": {
+          "delta_m": 569.517,
+          "vega_m": 14.297,
+          "curv_m": 22.785,
+          "total_m": 606.598
+        },
+        "Equity": {
+          "delta_m": 1150.211,
+          "vega_m": 16.431,
+          "curv_m": 30.23,
+          "total_m": 1196.872
+        },
+        "Commodity": {
+          "delta_m": 269.315,
+          "vega_m": 33.781,
+          "curv_m": 9.517,
+          "total_m": 312.613
+        },
+        "FX": {
+          "delta_m": 266.609,
+          "vega_m": 11.642,
+          "curv_m": 6.028,
+          "total_m": 284.278
+        }
+      }
+    },
+    {
+      "cert": 57890,
+      "name": "HSBC BANK USA NATIONAL ASSN",
+      "repdte": "20260930",
+      "trade_m": 33904.51,
+      "tradel_m": 1873.7,
+      "trfor_m": 0.0,
+      "obsdir_m": 1863699.1,
+      "rbct1_m": 17516.53,
+      "asset_m": 163383.73,
+      "sbm_low_m": 1521.022,
+      "sbm_med_m": 1583.224,
+      "sbm_high_m": 1640.887,
+      "sbm_port_m": 1640.887,
+      "sbm_rc_max_m": 1658.237,
+      "delta_bind_m": 1493.216,
+      "vega_bind_m": 114.001,
+      "curv_bind_m": 33.67,
+      "rrao_m": 5.032,
+      "total_sa_m": 1645.919,
+      "sa_pct_tier1": 9.396,
+      "binding_scenario": "High",
+      "risk_classes": {
+        "GIRR": {
+          "delta_m": 307.04,
+          "vega_m": 82.135,
+          "curv_m": 4.359,
+          "total_m": 393.535
+        },
+        "CSR": {
+          "delta_m": 311.173,
+          "vega_m": 6.288,
+          "curv_m": 10.021,
+          "total_m": 327.482
+        },
+        "Equity": {
+          "delta_m": 628.453,
+          "vega_m": 7.227,
+          "curv_m": 13.295,
+          "total_m": 648.975
+        },
+        "Commodity": {
+          "delta_m": 147.148,
+          "vega_m": 14.857,
+          "curv_m": 4.186,
+          "total_m": 166.191
+        },
+        "FX": {
+          "delta_m": 99.402,
+          "vega_m": 3.494,
+          "curv_m": 1.809,
+          "total_m": 104.705
+        }
+      }
+    },
+    {
+      "cert": 14,
+      "name": "STATE STREET BANK&TRUST CO",
+      "repdte": "20260930",
+      "trade_m": 9091.0,
+      "tradel_m": 4996.0,
+      "trfor_m": 2386.0,
+      "obsdir_m": 3702256.0,
+      "rbct1_m": 20318.0,
+      "asset_m": 397448.0,
+      "sbm_low_m": 234.229,
+      "sbm_med_m": 243.894,
+      "sbm_high_m": 252.848,
+      "sbm_port_m": 252.848,
+      "sbm_rc_max_m": 255.535,
+      "delta_bind_m": 225.527,
+      "vega_bind_m": 21.025,
+      "curv_bind_m": 6.296,
+      "rrao_m": 9.996,
+      "total_sa_m": 262.844,
+      "sa_pct_tier1": 1.294,
+      "binding_scenario": "High",
+      "risk_classes": {
+        "GIRR": {
+          "delta_m": 45.11,
+          "vega_m": 14.977,
+          "curv_m": 0.779,
+          "total_m": 60.866
+        },
+        "CSR": {
+          "delta_m": 46.653,
+          "vega_m": 1.171,
+          "curv_m": 1.866,
+          "total_m": 49.691
+        },
+        "Equity": {
+          "delta_m": 94.222,
+          "vega_m": 1.346,
+          "curv_m": 2.476,
+          "total_m": 98.044
+        },
+        "Commodity": {
+          "delta_m": 22.061,
+          "vega_m": 2.767,
+          "curv_m": 0.78,
+          "total_m": 25.608
+        },
+        "FX": {
+          "delta_m": 17.481,
+          "vega_m": 0.763,
+          "curv_m": 0.395,
+          "total_m": 18.64
+        }
+      }
+    },
+    {
+      "cert": 639,
+      "name": "BANK OF NEW YORK MELLON",
+      "repdte": "20260930",
+      "trade_m": 8694.0,
+      "tradel_m": 3154.0,
+      "trfor_m": 1238.0,
+      "obsdir_m": 1916018.0,
+      "rbct1_m": 21588.0,
+      "asset_m": 392893.0,
+      "sbm_low_m": 289.684,
+      "sbm_med_m": 301.277,
+      "sbm_high_m": 312.021,
+      "sbm_port_m": 312.021,
+      "sbm_rc_max_m": 315.248,
+      "delta_bind_m": 277.881,
+      "vega_bind_m": 26.356,
+      "curv_bind_m": 7.784,
+      "rrao_m": 5.173,
+      "total_sa_m": 317.194,
+      "sa_pct_tier1": 1.469,
+      "binding_scenario": "High",
+      "risk_classes": {
+        "GIRR": {
+          "delta_m": 57.139,
+          "vega_m": 18.989,
+          "curv_m": 1.008,
+          "total_m": 77.135
+        },
+        "CSR": {
+          "delta_m": 57.908,
+          "vega_m": 1.454,
+          "curv_m": 2.317,
+          "total_m": 61.678
+        },
+        "Equity": {
+          "delta_m": 116.952,
+          "vega_m": 1.671,
+          "curv_m": 3.074,
+          "total_m": 121.697
+        },
+        "Commodity": {
+          "delta_m": 27.384,
+          "vega_m": 3.435,
+          "curv_m": 0.968,
+          "total_m": 31.786
+        },
+        "FX": {
+          "delta_m": 18.498,
+          "vega_m": 0.808,
+          "curv_m": 0.418,
+          "total_m": 19.724
+        }
+      }
+    },
+    {
+      "cert": 6548,
+      "name": "U S BANK NATIONAL ASSN",
+      "repdte": "20260930",
+      "trade_m": 5727.61,
+      "tradel_m": 5593.78,
+      "trfor_m": 0.0,
+      "obsdir_m": 1851427.89,
+      "rbct1_m": 63998.63,
+      "asset_m": 685331.51,
+      "sbm_low_m": 68.983,
+      "sbm_med_m": 71.743,
+      "sbm_high_m": 74.302,
+      "sbm_port_m": 74.302,
+      "sbm_rc_max_m": 75.07,
+      "delta_bind_m": 66.172,
+      "vega_bind_m": 6.276,
+      "curv_bind_m": 1.854,
+      "rrao_m": 4.999,
+      "total_sa_m": 79.301,
+      "sa_pct_tier1": 0.124,
+      "binding_scenario": "High",
+      "risk_classes": {
+        "GIRR": {
+          "delta_m": 13.607,
+          "vega_m": 4.522,
+          "curv_m": 0.24,
+          "total_m": 18.368
+        },
+        "CSR": {
+          "delta_m": 13.79,
+          "vega_m": 0.346,
+          "curv_m": 0.552,
+          "total_m": 14.687
+        },
+        "Equity": {
+          "delta_m": 27.85,
+          "vega_m": 0.398,
+          "curv_m": 0.732,
+          "total_m": 28.98
+        },
+        "Commodity": {
+          "delta_m": 6.521,
+          "vega_m": 0.818,
+          "curv_m": 0.23,
+          "total_m": 7.569
+        },
+        "FX": {
+          "delta_m": 4.405,
+          "vega_m": 0.192,
+          "curv_m": 0.1,
+          "total_m": 4.697
+        }
+      }
+    }
+  ],
+  "euler_attribution_p0": {
+    "bank": "JPMORGAN CHASE BANK NA",
+    "binding_scenario": "High",
+    "delta_true_m": 25537.117091,
+    "delta_euler_sum_m": 25537.117091,
+    "delta_euler_rel_err": 4.2737543092968415e-16,
+    "vega_true_m": 2083.54093,
+    "vega_euler_sum_m": 2083.54093,
+    "vega_euler_rel_err": 0.0,
+    "delta_by_risk_class_m": {
+      "GIRR": 4596.504,
+      "CSR": 5098.981,
+      "Equity": 10298.042,
+      "Commodity": 2411.225,
+      "FX": 3132.365
+    },
+    "top_15_delta_factors": [
+      {
+        "factor": "GIRR:USD:OIS:30Y",
+        "sensitivity_m": -442650.93,
+        "marginal_cap": -0.00736,
+        "euler_contrib_m": 3257.837,
+        "share_of_delta_pct": 12.757
+      },
+      {
+        "factor": "GIRR:USD:OIS:10Y",
+        "sensitivity_m": -296196.5,
+        "marginal_cap": -0.007478,
+        "euler_contrib_m": 2215.063,
+        "share_of_delta_pct": 8.674
+      },
+      {
+        "factor": "FX:USD/EUR",
+        "sensitivity_m": 22502.62,
+        "marginal_cap": 0.097423,
+        "euler_contrib_m": 2192.276,
+        "share_of_delta_pct": 8.585
+      },
+      {
+        "factor": "GIRR:USD:SWP:30Y",
+        "sensitivity_m": 274443.58,
+        "marginal_cap": -0.007357,
+        "euler_contrib_m": -2019.117,
+        "share_of_delta_pct": -7.907
+      },
+      {
+        "factor": "CSR:B3:N1:10Y",
+        "sensitivity_m": -39349.03,
+        "marginal_cap": -0.040324,
+        "euler_contrib_m": 1586.707,
+        "share_of_delta_pct": 6.213
+      },
+      {
+        "factor": "EQ:B8:S1",
+        "sensitivity_m": 4981.28,
+        "marginal_cap": 0.292468,
+        "euler_contrib_m": 1456.864,
+        "share_of_delta_pct": 5.705
+      },
+      {
+        "factor": "GIRR:USD:SWP:10Y",
+        "sensitivity_m": 183641.83,
+        "marginal_cap": -0.007478,
+        "euler_contrib_m": -1373.235,
+        "share_of_delta_pct": -5.377
+      },
+      {
+        "factor": "EQ:B8:S2",
+        "sensitivity_m": 4447.58,
+        "marginal_cap": 0.28356,
+        "euler_contrib_m": 1261.154,
+        "share_of_delta_pct": 4.939
+      },
+      {
+        "factor": "COM:B2:G1:3M",
+        "sensitivity_m": 4066.35,
+        "marginal_cap": 0.281014,
+        "euler_contrib_m": 1142.703,
+        "share_of_delta_pct": 4.475
+      },
+      {
+        "factor": "COM:B2:G1:1Y",
+        "sensitivity_m": 4066.35,
+        "marginal_cap": 0.281014,
+        "euler_contrib_m": 1142.703,
+        "share_of_delta_pct": 4.475
+      },
+      {
+        "factor": "GIRR:USD:OIS:5Y",
+        "sensitivity_m": -148324.22,
+        "marginal_cap": -0.007494,
+        "euler_contrib_m": 1111.55,
+        "share_of_delta_pct": 4.353
+      },
+      {
+        "factor": "CSR:B3:N1:5Y",
+        "sensitivity_m": -27544.32,
+        "marginal_cap": -0.03958,
+        "euler_contrib_m": 1090.192,
+        "share_of_delta_pct": 4.269
+      },
+      {
+        "factor": "EQ:B8:S3",
+        "sensitivity_m": 3913.87,
+        "marginal_cap": 0.274652,
+        "euler_contrib_m": 1074.952,
+        "share_of_delta_pct": 4.209
+      },
+      {
+        "factor": "FX:USD/GBP",
+        "sensitivity_m": 11913.15,
+        "marginal_cap": 0.087915,
+        "euler_contrib_m": 1047.345,
+        "share_of_delta_pct": 4.101
+      },
+      {
+        "factor": "GIRR:EUR:OIS:30Y",
+        "sensitivity_m": -158224.16,
+        "marginal_cap": -0.006193,
+        "euler_contrib_m": 979.943,
+        "share_of_delta_pct": 3.837
+      }
+    ]
+  },
+  "stress_sweep_10k": {
+    "n_portfolios": 10000,
+    "binding_scenario_counts": {
+      "Low": 1146,
+      "Medium": 255,
+      "High": 8599
+    },
+    "alt_spec_hits_mar21_4_5b": 8,
+    "portfolios_with_alt_spec": 8,
+    "mean_total_sa_m": 5400.502,
+    "median_total_sa_m": 3143.721,
+    "p95_total_sa_m": 26401.172,
+    "max_total_sa_m": 33562.516,
+    "mean_rc_max_penalty_m": 113.148,
+    "max_rc_max_penalty_m": 1553.305,
+    "high_minus_low_pct_of_med": {
+      "p05": -1.008,
+      "median": 3.849,
+      "p95": 8.163
+    }
+  }
+}

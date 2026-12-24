@@ -1,0 +1,175 @@
+{
+  "schema_version": 1,
+  "generated_utc": "2026-12-24T15:26:50Z",
+  "expected_file_count": 21,
+  "files": {
+    "bis_mar21.html": {
+      "path": "data/raw/bis_mar21.html",
+      "bytes": 820899,
+      "sha256": "41f5cb98665726a23d7cdc38bb1a95e3600d7d7660db1d725c41c493f78d339b",
+      "url": "https://www.bis.org/committees/bcbs/basel-framework/standard/mar/21/inforce/2023-01-01/published/2026-03-23",
+      "source": "BCBS Basel Framework MAR21 (Sensitivities-Based Method)",
+      "category": "regulatory_standard"
+    },
+    "bis_mar23.html": {
+      "path": "data/raw/bis_mar23.html",
+      "bytes": 264147,
+      "sha256": "0976c8aa98a82be7280ff53fdfb2734411160d35490dcdb29f0c9feabb799629",
+      "url": "https://www.bis.org/committees/bcbs/basel-framework/standard/mar/23/inforce/2023-01-01/published/2020-03-27",
+      "source": "BCBS Basel Framework MAR23 (Residual Risk Add-On)",
+      "category": "regulatory_standard"
+    },
+    "fdic_dealers_q3_2026.json": {
+      "path": "data/raw/fdic_dealers_q3_2026.json",
+      "bytes": 7258,
+      "sha256": "16c3c460ee0d9588666831a83b7b007e88efb3c882d42393975d34d3cc1527ca",
+      "url": "https://api.fdic.gov/banks/financials?filters=ACTIVE:1%20AND%20INSFDIC:1%20AND%20REPDTE:20260930%20AND%20TRADE:%5B1000000%20TO%20*%5D&fields=CERT,NAME,REPDTE,ASSET,LIAB,EQTOT,RBCT1J,RBCRWAJ,RBC1AAJ,TRADE,TRADEL,TRFOR,OBSDIR,SC,SCUST,SCAGE,SCMUNI,SCMTGBK&sort_by=TRADE&sort_order=DESC&limit=25",
+      "source": "FDIC BankFind Financials API (Call Report Q3 2026, ACTIVE:1 AND INSFDIC:1)",
+      "category": "bank_call_report"
+    },
+    "fred_bamlc0a0cm.csv": {
+      "path": "data/raw/fred_bamlc0a0cm.csv",
+      "bytes": 12668,
+      "sha256": "0e0abeb84c9bea046c45b68bb6e76fe857a392a62e92beeb4d1f7a331a134686",
+      "url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=BAMLC0A0CM",
+      "source": "FRED ICE BofA US Corporate Index Option-Adjusted Spread (IG)",
+      "category": "credit_csr"
+    },
+    "fred_bamlh0a0hym2.csv": {
+      "path": "data/raw/fred_bamlh0a0hym2.csv",
+      "bytes": 12674,
+      "sha256": "acc5ff24ae3a9bb0dd27c9dee30e6ca45f5cc81fd50c5170aa542e5cbcb28f1e",
+      "url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=BAMLH0A0HYM2",
+      "source": "FRED ICE BofA US High Yield Index Option-Adjusted Spread (HY)",
+      "category": "credit_csr"
+    },
+    "fred_dcoilwtico.csv": {
+      "path": "data/raw/fred_dcoilwtico.csv",
+      "bytes": 176725,
+      "sha256": "152a62af12aa75148c6c4adcaa907f7d1d67ce0cbcd8fa6998cfd009624aaa86",
+      "url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DCOILWTICO",
+      "source": "FRED Crude Oil Prices: West Texas Intermediate (WTI) Cushing",
+      "category": "commodity"
+    },
+    "fred_dexjpus.csv": {
+      "path": "data/raw/fred_dexjpus.csv",
+      "bytes": 257873,
+      "sha256": "e44cba0410186aef058a8f5f9657a927d5c2a16578a1f9e3ed9b48f9e3562de9",
+      "url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DEXJPUS",
+      "source": "FRED H.10 Japanese Yen to One U.S. Dollar Spot Exchange Rate",
+      "category": "fx"
+    },
+    "fred_dexuseu.csv": {
+      "path": "data/raw/fred_dexuseu.csv",
+      "bytes": 129637,
+      "sha256": "d2271cecb75416684437aa384631ae891f157911293f4d7468573fa5aea19e6a",
+      "url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DEXUSEU",
+      "source": "FRED H.10 U.S. Dollars to One Euro Spot Exchange Rate",
+      "category": "fx"
+    },
+    "fred_dexusuk.csv": {
+      "path": "data/raw/fred_dexusuk.csv",
+      "bytes": 259423,
+      "sha256": "f587f21beaca6fa1e9197294dc2381bf8d38dc450d3f195de12a0b60e6690873",
+      "url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DEXUSUK",
+      "source": "FRED H.10 U.S. Dollars to One U.K. Pound Spot Exchange Rate",
+      "category": "fx"
+    },
+    "fred_dgs1.csv": {
+      "path": "data/raw/fred_dgs1.csv",
+      "bytes": 269457,
+      "sha256": "ea7d478a5be20fb0aed4b347b343524d4b73e7c631750265c754de385aa3c46d",
+      "url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS1",
+      "source": "FRED H.15 1-Year Treasury Constant Maturity Rate",
+      "category": "rates_girr"
+    },
+    "fred_dgs10.csv": {
+      "path": "data/raw/fred_dgs10.csv",
+      "bytes": 269835,
+      "sha256": "d9484ed287ccb69d4bbf7ea75ec59a8bbe8e2523ac850f29fda58ffcaffd89e4",
+      "url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS10",
+      "source": "FRED H.15 10-Year Treasury Constant Maturity Rate",
+      "category": "rates_girr"
+    },
+    "fred_dgs2.csv": {
+      "path": "data/raw/fred_dgs2.csv",
+      "bytes": 210008,
+      "sha256": "6728ceac71db92ede79d8d12d5506700f80840b6e34bc5d53901dd4edce3b7bf",
+      "url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS2",
+      "source": "FRED H.15 2-Year Treasury Constant Maturity Rate",
+      "category": "rates_girr"
+    },
+    "fred_dgs20.csv": {
+      "path": "data/raw/fred_dgs20.csv",
+      "bytes": 263104,
+      "sha256": "86d8f1415df72702954030c6c98b42e44d637995fc6764f286cd64806b53ce3d",
+      "url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS20",
+      "source": "FRED H.15 20-Year Treasury Constant Maturity Rate",
+      "category": "rates_girr"
+    },
+    "fred_dgs3.csv": {
+      "path": "data/raw/fred_dgs3.csv",
+      "bytes": 269556,
+      "sha256": "6de68d4c3e072cbd4896405b8d48e0ef065fe5ef12ebe8017e9d4944c02b6b6c",
+      "url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS3",
+      "source": "FRED H.15 3-Year Treasury Constant Maturity Rate",
+      "category": "rates_girr"
+    },
+    "fred_dgs30.csv": {
+      "path": "data/raw/fred_dgs30.csv",
+      "bytes": 207429,
+      "sha256": "60474603846eadb56a6b9b288991b9f024061dfcc3ac4831d12f3521398a1fd0",
+      "url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS30",
+      "source": "FRED H.15 30-Year Treasury Constant Maturity Rate",
+      "category": "rates_girr"
+    },
+    "fred_dgs3mo.csv": {
+      "path": "data/raw/fred_dgs3mo.csv",
+      "bytes": 187559,
+      "sha256": "b45a62313b3b25db5f3c9d9e6ed569153dc709f6076386bce990d1f28b4cdd8e",
+      "url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS3MO",
+      "source": "FRED H.15 3-Month Treasury Constant Maturity Rate",
+      "category": "rates_girr"
+    },
+    "fred_dgs5.csv": {
+      "path": "data/raw/fred_dgs5.csv",
+      "bytes": 269661,
+      "sha256": "f6f4fe5f967c509dbf74bf1f4918bdeef4e309e5c2a5cfa6354d80ca2ea58a25",
+      "url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS5",
+      "source": "FRED H.15 5-Year Treasury Constant Maturity Rate",
+      "category": "rates_girr"
+    },
+    "fred_dgs6mo.csv": {
+      "path": "data/raw/fred_dgs6mo.csv",
+      "bytes": 187615,
+      "sha256": "2e10c75b7f6f87c7a36a7d207a393867d4ed76b15a012e0a239592e631eb1d34",
+      "url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS6MO",
+      "source": "FRED H.15 6-Month Treasury Constant Maturity Rate",
+      "category": "rates_girr"
+    },
+    "fred_dgs7.csv": {
+      "path": "data/raw/fred_dgs7.csv",
+      "bytes": 238855,
+      "sha256": "4b1b4019d61ca24d96b2a5943f6a6728230b9d8edf79db5c850f407c83159f4b",
+      "url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS7",
+      "source": "FRED H.15 7-Year Treasury Constant Maturity Rate",
+      "category": "rates_girr"
+    },
+    "fred_sp500.csv": {
+      "path": "data/raw/fred_sp500.csv",
+      "bytes": 48891,
+      "sha256": "bf73913b5dd34f084b86c4430410dca0f066621c5d7ac3f2ddbd3d309bb9f16c",
+      "url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=SP500",
+      "source": "FRED S&P 500 Equity Index",
+      "category": "equity"
+    },
+    "fred_vixcls.csv": {
+      "path": "data/raw/fred_vixcls.csv",
+      "bytes": 162445,
+      "sha256": "cf6bc2f85bd2bf7c72de47be5fd9f2a4086eebcb7ce49256d1fcb4707de0dd21",
+      "url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=VIXCLS",
+      "source": "FRED CBOE Volatility Index (VIX)",
+      "category": "volatility"
+    }
+  }
+}

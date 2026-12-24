@@ -1,0 +1,145 @@
+{
+  "generated_utc": "2026-12-24T15:55:52Z",
+  "hardware": {
+    "cpu": "Apple M5 Max",
+    "arch": "arm64",
+    "os": "Darwin 27.3.0"
+  },
+  "workload": {
+    "n_portfolios": 10000,
+    "n_rc": 5,
+    "total_delta_rf": 160,
+    "total_vega_rf": 64,
+    "total_curv_rf": 40,
+    "input_bytes": 30901664,
+    "n_warmup": 2,
+    "n_trials": 11
+  },
+  "python_reference": {
+    "compute_ms": 9024.553,
+    "wall_ms": 9024.639,
+    "portfolios_per_sec": 1108.1
+  },
+  "binaries": {
+    "frtbsbm_c": {
+      "binary_path": "dist/frtbsbm_c",
+      "binary_bytes": 34152,
+      "sha256": "c6b57ad1b058385ea5fbaedf86c0021be0cb679272b82a52b69440e62b21f6bb",
+      "cntfrq_hz": 1000000000,
+      "median_compute_ticks": 21749783,
+      "median_compute_ms": 21.7498,
+      "min_compute_ms": 21.6124,
+      "p25_compute_ms": 21.6928,
+      "p75_compute_ms": 21.8838,
+      "p95_compute_ms": 21.9775,
+      "median_wall_ms": 28.9019,
+      "portfolios_per_sec": 459774.7,
+      "trials_compute_ms": [
+        21.6124,
+        21.6533,
+        21.7734,
+        21.7323,
+        21.7429,
+        21.8641,
+        21.9461,
+        21.7498,
+        21.6457,
+        22.0089,
+        21.9035
+      ],
+      "parity_vs_python": {
+        "max_rel_total_sa": 1.3635505193507344e-14,
+        "max_abs_euler_delta_p0": 1.1102230246251565e-16,
+        "max_abs_euler_vega_p0": 4.440892098500626e-16,
+        "max_abs_euler_delta_mean": 1.1102230246251565e-16,
+        "max_abs_euler_vega_mean": 2.220446049250313e-16,
+        "binding_scen_exact_match": true,
+        "alt_spec_mask_exact_match": true,
+        "alt_spec_hits": 8
+      }
+    },
+    "frtbsbm_c_simd": {
+      "binary_path": "dist/frtbsbm_c_simd",
+      "binary_bytes": 34176,
+      "sha256": "4895c629f752ffa9eaf8d51a4d19be911ad1ca98e36fd2ad0907b5dfae0d1438",
+      "cntfrq_hz": 1000000000,
+      "median_compute_ticks": 16535527,
+      "median_compute_ms": 16.5355,
+      "min_compute_ms": 16.1922,
+      "p25_compute_ms": 16.3859,
+      "p75_compute_ms": 16.774,
+      "p95_compute_ms": 16.8973,
+      "median_wall_ms": 24.2202,
+      "portfolios_per_sec": 604758.5,
+      "trials_compute_ms": [
+        16.1922,
+        16.3821,
+        16.3549,
+        16.795,
+        16.3896,
+        16.9365,
+        16.5355,
+        16.4707,
+        16.6295,
+        16.858,
+        16.7531
+      ],
+      "parity_vs_python": {
+        "max_rel_total_sa": 7.938642327989232e-15,
+        "max_abs_euler_delta_p0": 5.551115123125783e-17,
+        "max_abs_euler_vega_p0": 2.220446049250313e-16,
+        "max_abs_euler_delta_mean": 1.1102230246251565e-16,
+        "max_abs_euler_vega_mean": 2.220446049250313e-16,
+        "binding_scen_exact_match": true,
+        "alt_spec_mask_exact_match": true,
+        "alt_spec_hits": 8
+      }
+    },
+    "frtbsbm_arm64": {
+      "binary_path": "dist/frtbsbm_arm64",
+      "binary_bytes": 16688,
+      "sha256": "674917e556c047f42b60ea14c23974d7da967214d8ea7b5235c035a04cb2b17f",
+      "cntfrq_hz": 24000000,
+      "median_compute_ticks": 204046,
+      "median_compute_ms": 8.5019,
+      "min_compute_ms": 8.4465,
+      "p25_compute_ms": 8.4689,
+      "p75_compute_ms": 8.7216,
+      "p95_compute_ms": 9.0576,
+      "median_wall_ms": 15.3939,
+      "portfolios_per_sec": 1176205.4,
+      "trials_compute_ms": [
+        8.5019,
+        8.5484,
+        8.4465,
+        8.5396,
+        8.4558,
+        8.4819,
+        8.4527,
+        8.4828,
+        8.8948,
+        8.9663,
+        9.1489
+      ],
+      "parity_vs_python": {
+        "max_rel_total_sa": 1.3635505193507344e-14,
+        "max_abs_euler_delta_p0": 5.551115123125783e-17,
+        "max_abs_euler_vega_p0": 4.440892098500626e-16,
+        "max_abs_euler_delta_mean": 7.216449660063518e-16,
+        "max_abs_euler_vega_mean": 2.3314683517128287e-15,
+        "binding_scen_exact_match": true,
+        "alt_spec_mask_exact_match": true,
+        "alt_spec_hits": 8
+      },
+      "total_insns": 3052,
+      "neon_insns": 596,
+      "dylib_count": 0
+    }
+  },
+  "speedups": {
+    "arm64_vs_c_scalar": 2.558,
+    "arm64_vs_c_simd": 1.945,
+    "arm64_vs_python": 1061.5,
+    "c_simd_vs_c_scalar": 1.315
+  }
+}
