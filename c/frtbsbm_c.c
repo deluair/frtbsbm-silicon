@@ -1,26 +1,87 @@
-/* Scalar C baseline for FRTB MAR21 SBM + MAR23 RRAO + Euler Attribution.
+/* Fair Scalar C baseline for FRTB MAR21 SBM + MAR23 RRAO + Euler Attribution.
  * Compiled with: clang -O3 -mcpu=native -fno-tree-vectorize -fno-slp-vectorize
+ *
+ * Uses the exact same one-shot correlation pre-pack, cached WS, and symmetric
+ * pre-touch as NEON-C and raw ARM64, isolating pure scalar vs NEON SIMD.
  */
 #include "frtbsbm_common.h"
 
-static inline double scale_corr(double r, int scen) {
-    if (scen == 1) return r;
-    if (scen == 0) {
-        double a = 2.0 * r - 1.0;
-        double b = 0.75 * r;
-        return a > b ? a : b;
-    }
+typedef struct {
+    double *rho_tri;
+    double *rho_scen;
+    double *gamma_scen;
+    size_t bkt_tri_off[3 * FRTB_MAX_BUCKETS_TOTAL];
+    size_t rho_tot;
+    size_t gamma_tot;
+} PrepackedCorr;
+
+static inline double scale_corr_low(double r) {
+    double a = 2.0 * r - 1.0;
+    double b = 0.75 * r;
+    return a > b ? a : b;
+}
+
+static inline double scale_corr_high(double r) {
     double h = 1.25 * r;
     return h < 1.0 ? h : 1.0;
+}
+
+static void prepack_correlations(const ParsedInput *pi, uint8_t *corr_buf, PrepackedCorr *pc) {
+    const FrtbHeader *h = &pi->hdr;
+    pc->rho_tot = pi->rho_tot;
+    pc->gamma_tot = pi->gamma_tot;
+    pc->rho_tri = (double *)corr_buf;
+    size_t rho_tri_bytes = pi->rho_tot * 16ULL + 64ULL;
+    pc->rho_scen = (double *)(corr_buf + rho_tri_bytes);
+    size_t rho_scen_bytes = pi->rho_tot * 24ULL + 64ULL;
+    pc->gamma_scen = (double *)(corr_buf + rho_tri_bytes + rho_scen_bytes);
+
+    double *rL = pc->rho_scen;
+    double *rM = rL + pi->rho_tot;
+    double *rH = rM + pi->rho_tot;
+    for (size_t i = 0; i < pi->rho_tot; i++) {
+        double r = pi->rho_pool[i];
+        rL[i] = scale_corr_low(r);
+        rM[i] = r;
+        rH[i] = scale_corr_high(r);
+    }
+
+    double *gL = pc->gamma_scen;
+    double *gM = gL + pi->gamma_tot;
+    double *gH = gM + pi->gamma_tot;
+    for (size_t i = 0; i < pi->gamma_tot; i++) {
+        double g = pi->gamma_d_pool[i];
+        gL[i] = scale_corr_low(g);
+        gM[i] = g;
+        gH[i] = scale_corr_high(g);
+    }
+
+    uint32_t total_bkts = h->n_delta_buckets + h->n_vega_buckets + h->n_curv_buckets;
+    size_t cur = 0;
+    for (uint32_t b = 0; b < total_bkts; b++) {
+        pc->bkt_tri_off[b] = cur;
+        uint32_t m = pi->d_buckets[b].rf_cnt;
+        size_t roff = pi->d_buckets[b].rho_off;
+        for (uint32_t i = 0; i < m; i++) {
+            size_t row = roff + (size_t)i * m;
+            for (uint32_t j = i + 1; j < m; j++) {
+                pc->rho_tri[cur++] = rL[row + j];
+                pc->rho_tri[cur++] = rM[row + j];
+                pc->rho_tri[cur++] = rH[row + j];
+            }
+        }
+    }
 }
 
 static void eval_delta_or_vega_rc(
     const BucketDesc *buckets,
     uint32_t nb,
+    uint32_t bkt_global_base,
     const double *rw_base,
-    const double *rho_pool,
-    const double *gamma_base,
+    const PrepackedCorr *pc,
+    size_t gamma_off,
     const double *sens,
+    double *ws_cache,
     double caps_out[3],
     uint32_t *alt_bits_out,
     double kb_save[3][FRTB_MAX_BUCKETS_PER_RC],
@@ -33,16 +94,16 @@ static void eval_delta_or_vega_rc(
         *alt_bits_out = 0;
         return;
     }
-    double ws_all[FRTB_MAX_BUCKETS_PER_RC][FRTB_MAX_RF_PER_BUCKET];
     uint32_t rf_off = 0;
     for (uint32_t bi = 0; bi < nb; bi++) {
         uint32_t m = buckets[bi].rf_cnt;
+        double *ws = ws_cache + rf_off;
         double sb = 0.0;
         double diag = 0.0;
         double abs_sum = 0.0;
         for (uint32_t k = 0; k < m; k++) {
             double w = rw_base[rf_off + k] * sens[rf_off + k];
-            ws_all[bi][k] = w;
+            ws[k] = w;
             sb += w;
             diag += w * w;
             abs_sum += fabs(w);
@@ -51,33 +112,28 @@ static void eval_delta_or_vega_rc(
         if (buckets[bi].bucket_flags & BUCKET_FLAG_OTHER) {
             kb_save[0][bi] = kb_save[1][bi] = kb_save[2][bi] = abs_sum;
         } else {
-            const double *rho = rho_pool + buckets[bi].rho_off;
+            const double *tri = pc->rho_tri + pc->bkt_tri_off[bkt_global_base + bi];
             double off_l = 0.0, off_m = 0.0, off_h = 0.0;
-            for (uint32_t k = 0; k < m; k++) {
-                double wk = ws_all[bi][k];
-                const double *row = rho + (size_t)k * m;
-                for (uint32_t l = k + 1; l < m; l++) {
-                    double prod = wk * ws_all[bi][l];
-                    double r = row[l];
-                    double rl = (2.0 * r - 1.0 > 0.75 * r) ? (2.0 * r - 1.0) : (0.75 * r);
-                    double rh = (1.25 * r < 1.0) ? (1.25 * r) : 1.0;
-                    off_l += rl * prod;
-                    off_m += r * prod;
-                    off_h += rh * prod;
+            for (uint32_t i = 0; i < m; i++) {
+                double wi = ws[i];
+                for (uint32_t j = i + 1; j < m; j++) {
+                    double prod = wi * ws[j];
+                    off_l += tri[0] * prod;
+                    off_m += tri[1] * prod;
+                    off_h += tri[2] * prod;
+                    tri += 3;
                 }
             }
-            double ql = diag + 2.0 * off_l;
-            double qm = diag + 2.0 * off_m;
-            double qh = diag + 2.0 * off_h;
-            kb_save[0][bi] = ql > 0.0 ? sqrt(ql) : 0.0;
-            kb_save[1][bi] = qm > 0.0 ? sqrt(qm) : 0.0;
-            kb_save[2][bi] = qh > 0.0 ? sqrt(qh) : 0.0;
+            kb_save[0][bi] = safe_sqrt_pos(diag + 2.0 * off_l);
+            kb_save[1][bi] = safe_sqrt_pos(diag + 2.0 * off_m);
+            kb_save[2][bi] = safe_sqrt_pos(diag + 2.0 * off_h);
         }
         rf_off += m;
     }
 
     uint32_t alt_bits = 0;
     for (int s = 0; s < 3; s++) {
+        const double *gs = pc->gamma_scen + (size_t)s * pc->gamma_tot + gamma_off;
         double diag_rc = 0.0;
         double cross_rc = 0.0;
         for (uint32_t b = 0; b < nb; b++) {
@@ -87,13 +143,11 @@ static void eval_delta_or_vega_rc(
             if (buckets[b].bucket_flags & BUCKET_FLAG_OTHER) continue;
             for (uint32_t c = b + 1; c < nb; c++) {
                 if (buckets[c].bucket_flags & BUCKET_FLAG_OTHER) continue;
-                double g = scale_corr(gamma_base[(size_t)b * nb + c], s);
-                cross_rc += g * sb_save[b] * sb_save[c];
+                cross_rc += gs[(size_t)b * nb + c] * sb_save[b] * sb_save[c];
             }
         }
         double q_rc = diag_rc + 2.0 * cross_rc;
         if (q_rc < 0.0) {
-            /* MAR21.4(5)(b) alternative specification */
             used_alt_save[s] = 1;
             alt_bits |= (1U << s);
             for (uint32_t b = 0; b < nb; b++) {
@@ -108,15 +162,14 @@ static void eval_delta_or_vega_rc(
                 if (buckets[b].bucket_flags & BUCKET_FLAG_OTHER) continue;
                 for (uint32_t c = b + 1; c < nb; c++) {
                     if (buckets[c].bucket_flags & BUCKET_FLAG_OTHER) continue;
-                    double g = scale_corr(gamma_base[(size_t)b * nb + c], s);
-                    cross_alt += g * seff_save[s][b] * seff_save[s][c];
+                    cross_alt += gs[(size_t)b * nb + c] * seff_save[s][b] * seff_save[s][c];
                 }
             }
             q_rc = diag_rc + 2.0 * cross_alt;
         } else {
             used_alt_save[s] = 0;
         }
-        caps_out[s] = q_rc > 0.0 ? sqrt(q_rc) : 0.0;
+        caps_out[s] = safe_sqrt_pos(q_rc);
     }
     *alt_bits_out = alt_bits;
 }
@@ -125,9 +178,9 @@ static void eval_euler_rc(
     const BucketDesc *buckets,
     uint32_t nb,
     const double *rw_base,
-    const double *rho_pool,
-    const double *gamma_base,
-    const double *sens,
+    const PrepackedCorr *pc,
+    size_t gamma_off,
+    const double *ws_cache,
     int scen,
     double cap,
     const double kb[FRTB_MAX_BUCKETS_PER_RC],
@@ -142,6 +195,8 @@ static void eval_euler_rc(
         for (uint32_t k = 0; k < total_rf; k++) grad_out[k] = 0.0;
         return;
     }
+    const double *gs = pc->gamma_scen + (size_t)scen * pc->gamma_tot + gamma_off;
+    const double *rs = pc->rho_scen + (size_t)scen * pc->rho_tot;
     double gb[FRTB_MAX_BUCKETS_PER_RC];
     for (uint32_t b = 0; b < nb; b++) {
         if (buckets[b].bucket_flags & BUCKET_FLAG_OTHER) {
@@ -151,7 +206,7 @@ static void eval_euler_rc(
         double acc = 0.0;
         for (uint32_t c = 0; c < nb; c++) {
             if (c == b || (buckets[c].bucket_flags & BUCKET_FLAG_OTHER)) continue;
-            acc += scale_corr(gamma_base[(size_t)b * nb + c], scen) * seff[c];
+            acc += gs[(size_t)b * nb + c] * seff[c];
         }
         gb[b] = acc;
     }
@@ -159,15 +214,14 @@ static void eval_euler_rc(
     double inv_cap = 1.0 / cap;
     for (uint32_t b = 0; b < nb; b++) {
         uint32_t m = buckets[b].rf_cnt;
-        double ws[FRTB_MAX_RF_PER_BUCKET];
-        for (uint32_t k = 0; k < m; k++) ws[k] = rw_base[off + k] * sens[off + k];
+        const double *ws = ws_cache + off;
         if (buckets[b].bucket_flags & BUCKET_FLAG_OTHER) {
             for (uint32_t k = 0; k < m; k++) {
                 double sgn = ws[k] > 0.0 ? 1.0 : (ws[k] < 0.0 ? -1.0 : 0.0);
                 grad_out[off + k] = rw_base[off + k] * (kb[b] * sgn * inv_cap);
             }
         } else {
-            const double *rho = rho_pool + buckets[b].rho_off;
+            const double *rho = rs + buckets[b].rho_off;
             int clipped = used_alt && (fabs(sb[b]) > kb[b]);
             if (clipped) {
                 if (kb[b] <= 0.0) {
@@ -176,21 +230,23 @@ static void eval_euler_rc(
                     double sigma = sb[b] > 0.0 ? 1.0 : -1.0;
                     double scale = (1.0 + sigma * gb[b] / kb[b]) * inv_cap;
                     for (uint32_t k = 0; k < m; k++) {
-                        double rws = ws[k];
+                        double rws = 0.0;
                         const double *row = rho + (size_t)k * m;
-                        for (uint32_t l = 0; l < m; l++) {
-                            if (l != k) rws += scale_corr(row[l], scen) * ws[l];
-                        }
+                        for (uint32_t l = 0; l < m; l++) rws += row[l] * ws[l];
                         grad_out[off + k] = rw_base[off + k] * rws * scale;
                     }
                 }
+            } else if (kb[b] <= 0.0) {
+                /* Floored intra-bucket quadratic (Q_b <= 0 -> K_b = 0): d(K_b^2)/d(WS) = 0. */
+                double term = gb[b] * inv_cap;
+                for (uint32_t k = 0; k < m; k++) {
+                    grad_out[off + k] = rw_base[off + k] * term;
+                }
             } else {
                 for (uint32_t k = 0; k < m; k++) {
-                    double rws = ws[k];
+                    double rws = 0.0;
                     const double *row = rho + (size_t)k * m;
-                    for (uint32_t l = 0; l < m; l++) {
-                        if (l != k) rws += scale_corr(row[l], scen) * ws[l];
-                    }
+                    for (uint32_t l = 0; l < m; l++) rws += row[l] * ws[l];
                     grad_out[off + k] = rw_base[off + k] * (rws + gb[b]) * inv_cap;
                 }
             }
@@ -202,9 +258,11 @@ static void eval_euler_rc(
 static void eval_curv_rc(
     const BucketDesc *buckets,
     uint32_t nb,
-    const double *rw_base,
-    const double *rho_pool,
-    const double *gamma_base,
+    uint32_t bkt_global_base,
+    const double *rw_up,
+    const double *rw_dn,
+    const PrepackedCorr *pc,
+    size_t gamma_off,
     const double *v0,
     const double *vup,
     const double *vdn,
@@ -225,53 +283,60 @@ static void eval_curv_rc(
         double diag_u = 0.0, diag_d = 0.0;
         double pos_sum_u = 0.0, pos_sum_d = 0.0;
         for (uint32_t k = 0; k < m; k++) {
-            double rw = rw_base[rf_off + k];
-            double u = -(vup[rf_off + k] - v0[rf_off + k] - rw * sdelta[rf_off + k]);
-            double d = -(vdn[rf_off + k] - v0[rf_off + k] + rw * sdelta[rf_off + k]);
+            double u = -(vup[rf_off + k] - v0[rf_off + k] - rw_up[rf_off + k] * sdelta[rf_off + k]);
+            double d = -(vdn[rf_off + k] - v0[rf_off + k] + rw_dn[rf_off + k] * sdelta[rf_off + k]);
             cu[k] = u;
             cd[k] = d;
             sum_u += u;
             sum_d += d;
-            if (u > 0.0) { diag_u += u * u; pos_sum_u += u; }
-            if (d > 0.0) { diag_d += d * d; pos_sum_d += d; }
+            if (!(u <= 0.0)) { diag_u += u * u; pos_sum_u += u; }
+            if (!(d <= 0.0)) { diag_d += d * d; pos_sum_d += d; }
         }
         if (buckets[bi].bucket_flags & BUCKET_FLAG_OTHER) {
-            double ksel = pos_sum_u;
-            double ssel = sum_u;
-            if (!(pos_sum_u > pos_sum_d || (pos_sum_u == pos_sum_d && sum_u > sum_d))) {
+            double ksel, ssel;
+            if (!is_finite_f64(pos_sum_u) || !is_finite_f64(pos_sum_d) ||
+                !is_finite_f64(sum_u) || !is_finite_f64(sum_d)) {
+                ksel = NAN;
+                ssel = NAN;
+            } else if (pos_sum_u > pos_sum_d || (pos_sum_u == pos_sum_d && sum_u > sum_d)) {
+                ksel = pos_sum_u;
+                ssel = sum_u;
+            } else {
                 ksel = pos_sum_d;
                 ssel = sum_d;
             }
             for (int s = 0; s < 3; s++) { kb[s][bi] = ksel; sb[s][bi] = ssel; }
         } else {
-            const double *rho = rho_pool + buckets[bi].rho_off;
+            const double *tri = pc->rho_tri + pc->bkt_tri_off[bkt_global_base + bi];
             double ou_l = 0.0, ou_m = 0.0, ou_h = 0.0;
             double od_l = 0.0, od_m = 0.0, od_h = 0.0;
-            for (uint32_t k = 0; k < m; k++) {
-                double uk = cu[k], dk = cd[k];
-                const double *row = rho + (size_t)k * m;
-                for (uint32_t l = k + 1; l < m; l++) {
-                    double r = row[l];
-                    double rl = (2.0 * r - 1.0 > 0.75 * r) ? (2.0 * r - 1.0) : (0.75 * r);
-                    double rh = (1.25 * r < 1.0) ? (1.25 * r) : 1.0;
-                    double ul = cu[l];
-                    if (!(uk < 0.0 && ul < 0.0)) {
-                        double p = uk * ul;
-                        ou_l += rl * p; ou_m += r * p; ou_h += rh * p;
+            for (uint32_t i = 0; i < m; i++) {
+                double ui = cu[i], di = cd[i];
+                for (uint32_t j = i + 1; j < m; j++) {
+                    double rl = tri[0], rm = tri[1], rh = tri[2];
+                    tri += 3;
+                    double uj = cu[j];
+                    if (!(ui < 0.0 && uj < 0.0)) {
+                        double p = ui * uj;
+                        ou_l += rl * p; ou_m += rm * p; ou_h += rh * p;
                     }
-                    double dl = cd[l];
-                    if (!(dk < 0.0 && dl < 0.0)) {
-                        double p = dk * dl;
-                        od_l += rl * p; od_m += r * p; od_h += rh * p;
+                    double dj = cd[j];
+                    if (!(di < 0.0 && dj < 0.0)) {
+                        double p = di * dj;
+                        od_l += rl * p; od_m += rm * p; od_h += rh * p;
                     }
                 }
             }
             double qu[3] = { diag_u + 2.0 * ou_l, diag_u + 2.0 * ou_m, diag_u + 2.0 * ou_h };
             double qd[3] = { diag_d + 2.0 * od_l, diag_d + 2.0 * od_m, diag_d + 2.0 * od_h };
             for (int s = 0; s < 3; s++) {
-                double ku = qu[s] > 0.0 ? sqrt(qu[s]) : 0.0;
-                double kd = qd[s] > 0.0 ? sqrt(qd[s]) : 0.0;
-                if (ku > kd || (ku == kd && sum_u > sum_d)) {
+                double ku = safe_sqrt_pos(qu[s]);
+                double kd = safe_sqrt_pos(qd[s]);
+                if (!is_finite_f64(ku) || !is_finite_f64(kd) ||
+                    !is_finite_f64(sum_u) || !is_finite_f64(sum_d)) {
+                    kb[s][bi] = NAN;
+                    sb[s][bi] = NAN;
+                } else if (ku > kd || (ku == kd && sum_u > sum_d)) {
                     kb[s][bi] = ku;
                     sb[s][bi] = sum_u;
                 } else {
@@ -284,6 +349,7 @@ static void eval_curv_rc(
     }
 
     for (int s = 0; s < 3; s++) {
+        const double *gs = pc->gamma_scen + (size_t)s * pc->gamma_tot + gamma_off;
         double q_rc = 0.0;
         for (uint32_t b = 0; b < nb; b++) {
             q_rc += kb[s][b] * kb[s][b];
@@ -291,19 +357,20 @@ static void eval_curv_rc(
             for (uint32_t c = b + 1; c < nb; c++) {
                 if (buckets[c].bucket_flags & BUCKET_FLAG_OTHER) continue;
                 if (!(sb[s][b] < 0.0 && sb[s][c] < 0.0)) {
-                    q_rc += 2.0 * scale_corr(gamma_base[(size_t)b * nb + c], s) * sb[s][b] * sb[s][c];
+                    q_rc += 2.0 * gs[(size_t)b * nb + c] * sb[s][b] * sb[s][c];
                 }
             }
         }
-        caps_out[s] = q_rc > 0.0 ? sqrt(q_rc) : 0.0;
+        caps_out[s] = safe_sqrt_pos(q_rc);
     }
 }
 
 int main(int argc, char **argv) {
     int in_fd = -1, out_fd = -1;
+    struct stat in_st;
     uint8_t *in_buf = NULL;
     size_t in_len = 0;
-    int rc = io_open_and_load(argc, argv, &in_fd, &out_fd, &in_buf, &in_len);
+    int rc = io_open_and_load_input(argc, argv, &in_fd, &in_st, &in_buf, &in_len);
     if (rc != 0) return rc;
 
     ParsedInput pi;
@@ -311,7 +378,13 @@ int main(int argc, char **argv) {
     if (rc != 0) {
         munmap(in_buf, in_len);
         close(in_fd);
-        close(out_fd);
+        return rc;
+    }
+
+    rc = io_open_output_checked(argv[2], &in_st, &out_fd);
+    if (rc != 0) {
+        munmap(in_buf, in_len);
+        close(in_fd);
         return rc;
     }
 
@@ -324,8 +397,18 @@ int main(int argc, char **argv) {
         close(out_fd);
         return 8;
     }
-    /* Matched pre-touch before starting timer */
     memset(out_buf, 0, out_len);
+
+    size_t corr_len = pi.rho_tot * 40ULL + pi.gamma_tot * 24ULL + 4096ULL;
+    uint8_t *corr_buf = (uint8_t *)mmap(NULL, corr_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (corr_buf == MAP_FAILED) {
+        munmap(out_buf, out_len);
+        munmap(in_buf, in_len);
+        close(in_fd);
+        close(out_fd);
+        return 8;
+    }
+    memset(corr_buf, 0, corr_len);
 
     size_t rec_sz = output_record_bytes(h->n_rc);
     double *euler_d_p0 = (double *)(out_buf + sizeof(FrtbOutHeader) + (size_t)h->n_portfolios * rec_sz);
@@ -334,8 +417,13 @@ int main(int argc, char **argv) {
     double *euler_v_mean = euler_d_mean + h->total_delta_rf;
     double tmp_ed[FRTB_MAX_RF_TOTAL];
     double tmp_ev[FRTB_MAX_RF_TOTAL];
+    double ws_d_cache[FRTB_MAX_RF_TOTAL];
+    double ws_v_cache[FRTB_MAX_RF_TOTAL];
+    PrepackedCorr pc;
 
     uint64_t t0 = read_cntvct();
+
+    prepack_correlations(&pi, corr_buf, &pc);
 
     uint32_t total_alt_hits = 0;
     double sum_sa = 0.0;
@@ -375,23 +463,22 @@ int main(int argc, char **argv) {
             const RcDesc *rd = &pi.rc_descs[r];
             uint32_t dbits = 0, vbits = 0;
             eval_delta_or_vega_rc(
-                pi.d_buckets + rd->d_boff, rd->d_bcnt,
-                pi.delta_rw + rd->d_roff, pi.rho_pool,
-                pi.gamma_d_pool + pi.gamma_d_off[r],
-                sd + rd->d_roff, rc_d + r * 3, &dbits,
+                pi.d_buckets + rd->d_boff, rd->d_bcnt, rd->d_boff,
+                pi.delta_rw + rd->d_roff, &pc, pi.gamma_d_off[r],
+                sd + rd->d_roff, ws_d_cache + rd->d_roff, rc_d + r * 3, &dbits,
                 d_kb[r], d_seff[r], d_sb[r], d_alt[r]
             );
             eval_delta_or_vega_rc(
-                pi.v_buckets + rd->v_boff, rd->v_bcnt,
-                pi.vega_rw + rd->v_roff, pi.rho_pool,
-                pi.gamma_v_pool + pi.gamma_v_off[r],
-                sv + rd->v_roff, rc_v + r * 3, &vbits,
+                pi.v_buckets + rd->v_boff, rd->v_bcnt, h->n_delta_buckets + rd->v_boff,
+                pi.vega_rw + rd->v_roff, &pc, pi.gd_tot + pi.gamma_v_off[r],
+                sv + rd->v_roff, ws_v_cache + rd->v_roff, rc_v + r * 3, &vbits,
                 v_kb[r], v_seff[r], v_sb[r], v_alt[r]
             );
             eval_curv_rc(
                 pi.c_buckets + rd->c_boff, rd->c_bcnt,
-                pi.curv_rw + rd->c_roff, pi.rho_pool,
-                pi.gamma_c_pool + pi.gamma_c_off[r],
+                h->n_delta_buckets + h->n_vega_buckets + rd->c_boff,
+                pi.curv_rw + rd->c_roff, pi.curv_rw_dn + rd->c_roff,
+                &pc, pi.gd_tot + pi.gv_tot + pi.gamma_c_off[r],
                 cv0 + rd->c_roff, cvu + rd->c_roff, cvd + rd->c_roff, csd + rd->c_roff,
                 rc_c + r * 3
             );
@@ -435,9 +522,8 @@ int main(int argc, char **argv) {
             if (rd->d_rcnt > 0) {
                 eval_euler_rc(
                     pi.d_buckets + rd->d_boff, rd->d_bcnt,
-                    pi.delta_rw + rd->d_roff, pi.rho_pool,
-                    pi.gamma_d_pool + pi.gamma_d_off[r],
-                    sd + rd->d_roff, (int)best_s, rc_d[r * 3 + best_s],
+                    pi.delta_rw + rd->d_roff, &pc, pi.gamma_d_off[r],
+                    ws_d_cache + rd->d_roff, (int)best_s, rc_d[r * 3 + best_s],
                     d_kb[r][best_s], d_seff[r][best_s], d_sb[r], d_alt[r][best_s],
                     tmp_ed + rd->d_roff
                 );
@@ -445,9 +531,8 @@ int main(int argc, char **argv) {
             if (rd->v_rcnt > 0) {
                 eval_euler_rc(
                     pi.v_buckets + rd->v_boff, rd->v_bcnt,
-                    pi.vega_rw + rd->v_roff, pi.rho_pool,
-                    pi.gamma_v_pool + pi.gamma_v_off[r],
-                    sv + rd->v_roff, (int)best_s, rc_v[r * 3 + best_s],
+                    pi.vega_rw + rd->v_roff, &pc, pi.gd_tot + pi.gamma_v_off[r],
+                    ws_v_cache + rd->v_roff, (int)best_s, rc_v[r * 3 + best_s],
                     v_kb[r][best_s], v_seff[r][best_s], v_sb[r], v_alt[r][best_s],
                     tmp_ev + rd->v_roff
                 );
@@ -479,8 +564,8 @@ int main(int argc, char **argv) {
     oh->mean_total_sa = sum_sa * inv_n;
     oh->max_total_sa = max_sa;
 
-    /* Post-compute output finiteness guard (exit 14) */
     if (!check_output_finiteness(out_buf, h)) {
+        munmap(corr_buf, corr_len);
         munmap(out_buf, out_len);
         munmap(in_buf, in_len);
         close(in_fd);
@@ -488,7 +573,8 @@ int main(int argc, char **argv) {
         return 14;
     }
 
-    rc = io_write_and_close(in_fd, out_fd, out_buf, out_len);
+    rc = io_truncate_write_and_close(in_fd, out_fd, out_buf, out_len);
+    munmap(corr_buf, corr_len);
     munmap(out_buf, out_len);
     munmap(in_buf, in_len);
     return rc;

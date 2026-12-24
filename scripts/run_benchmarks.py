@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run 10,000-portfolio FRTB MAR21 empirical analysis & Apple Silicon benchmarks.
+"""Run 10,000-portfolio FRTB MAR21 empirical analysis & interleaved Apple Silicon benchmarks.
 
 Writes strictly measured receipts to:
   results/benchmark_receipt.json
@@ -15,7 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import numpy as np
@@ -25,10 +25,14 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from frtbsbm.portfolio import build_empirical_batch
 from frtbsbm.reference import run_reference
-from frtbsbm.wire import RC_NAMES, SCEN_NAMES, read_output, write_input
+from frtbsbm.wire import RC_NAMES, SCEN_NAMES, PortfolioBatch, read_output, write_input
 
 DIST_DIR = ROOT / "dist"
 RESULTS_DIR = ROOT / "results"
+
+PACKED_FP_RE = re.compile(
+    r"\t(fadd|fsub|fmul|fmla|fmls|fdiv|fsqrt|fmax|fmin|fabs|fneg|fcm[a-z]+|faddp)\.2d\b"
+)
 
 
 def sha256_file(path: Path) -> str:
@@ -42,31 +46,47 @@ def cpu_brand() -> str:
         return platform.machine()
 
 
-def count_arm64_insns(binary: Path) -> tuple[int, int]:
+def count_arm64_insns(binary: Path) -> tuple[int, int, int]:
+    """Return (total_insns, all_neon_insns, packed_fp_neon_insns)."""
     dis = subprocess.check_output(["otool", "-tV", str(binary)], text=True)
     insns = [ln for ln in dis.splitlines() if re.match(r"^[0-9a-f]{16}\t", ln)]
     neon = [
         ln for ln in insns
         if re.search(r"\.(2d|16b|d)\b", ln) or re.search(r"\b(ldp|stp|ldr|str)\tq\d+", ln)
     ]
-    return len(insns), len(neon)
+    packed_fp = [ln for ln in insns if PACKED_FP_RE.search(ln)]
+    return len(insns), len(neon), len(packed_fp)
 
 
 def main() -> int:
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     n_portfolios = 10_000
     n_warmup = 2
-    n_trials = 11
+    n_trials = 15  # 5 full rotations across 3 binaries
 
     print(f"Building {n_portfolios:,d}-portfolio real FDIC Q3 2026 + FRED Dec 2026 batch...")
     batch, dealers, mkt, d_labels, _v_labels = build_empirical_batch(n_portfolios=n_portfolios)
+    total_d_rf = int(batch.s_delta.shape[1])
+    total_v_rf = int(batch.s_vega.shape[1])
+    total_c_rf = int(batch.curv_v0.shape[1])
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
         in_path = write_input(tmp_dir / "frtbsbm_10k.bin", batch)
         in_bytes = in_path.stat().st_size
 
-        # 1. Run Python/NumPy reference on full 10,000 portfolios (exact, un-extrapolated!)
+        # Single-portfolio (N=1) input for honest latency & spawn overhead measurement
+        b_n1 = PortfolioBatch(
+            batch.risk_classes,
+            batch.s_delta[:1], batch.s_vega[:1],
+            batch.curv_v0[:1], batch.curv_vup[:1],
+            batch.curv_vdn[:1], batch.curv_sdelta[:1],
+            batch.rrao_exotic[:1], batch.rrao_other[:1],
+            batch.rrao_exotic_rw, batch.rrao_other_rw,
+        )
+        in_n1_path = write_input(tmp_dir / "frtbsbm_n1.bin", b_n1)
+
+        # 1. Run Python/NumPy reference on full 10,000 portfolios (single un-extrapolated run)
         print("Running pure-Python/NumPy reference on all 10,000 portfolios...")
         t_py_wall0 = time.perf_counter()
         ref = run_reference(batch)
@@ -74,36 +94,51 @@ def main() -> int:
         py_compute_ms = ref.compute_ms
         print(f"  python_ref    : compute={py_compute_ms:.2f} ms  wall={py_wall_ms:.2f} ms")
 
-        # 2. Benchmark all 3 compiled binaries on exact same input file & timer boundaries
-        bins = {
-            "frtbsbm_c": DIST_DIR / "frtbsbm_c",
-            "frtbsbm_c_simd": DIST_DIR / "frtbsbm_c_simd",
-            "frtbsbm_arm64": DIST_DIR / "frtbsbm_arm64",
-        }
-        bench_entries: dict[str, dict[str, object]] = {}
+        # 2. Benchmark all 3 compiled binaries with INTERLEAVED ROTATING TRIALS
+        bin_names = ["frtbsbm_c", "frtbsbm_c_simd", "frtbsbm_arm64"]
+        bins = {name: DIST_DIR / name for name in bin_names}
+        out_paths = {name: tmp_dir / f"{name}_out.bin" for name in bin_names}
+
+        for name in bin_names:
+            for _ in range(n_warmup):
+                subprocess.check_call([str(bins[name]), str(in_path), str(out_paths[name])])
+
+        compute_ms_map: dict[str, list[float]] = {name: [] for name in bin_names}
+        wall_ms_map: dict[str, list[float]] = {name: [] for name in bin_names}
+        ticks_map: dict[str, list[int]] = {name: [] for name in bin_names}
         outputs = {}
 
-        for name, bpath in bins.items():
-            out_path = tmp_dir / f"{name}_out.bin"
-            for _ in range(n_warmup):
-                subprocess.check_call([str(bpath), str(in_path), str(out_path)])
-
-            compute_ms_list: list[float] = []
-            wall_ms_list: list[float] = []
-            ticks_list: list[int] = []
-            last_out = None
-            for _ in range(n_trials):
+        for trial in range(n_trials):
+            order = [bin_names[(trial + k) % len(bin_names)] for k in range(len(bin_names))]
+            for name in order:
                 w0 = time.perf_counter()
-                subprocess.check_call([str(bpath), str(in_path), str(out_path)])
-                wall_ms_list.append((time.perf_counter() - w0) * 1e3)
-                last_out = read_output(out_path)
-                compute_ms_list.append(last_out.compute_ms)
-                ticks_list.append(last_out.compute_ticks)
+                subprocess.check_call([str(bins[name]), str(in_path), str(out_paths[name])])
+                wall_ms_map[name].append((time.perf_counter() - w0) * 1e3)
+                out_obj = read_output(out_paths[name])
+                compute_ms_map[name].append(out_obj.compute_ms)
+                ticks_map[name].append(out_obj.compute_ticks)
+                outputs[name] = out_obj
 
-            assert last_out is not None
-            outputs[name] = last_out
-            c_arr = np.array(compute_ms_list, dtype=np.float64)
-            w_arr = np.array(wall_ms_list, dtype=np.float64)
+        # Measure N=1 single-portfolio latency (interleaved, 9 trials)
+        n1_compute_map: dict[str, list[float]] = {name: [] for name in bin_names}
+        n1_wall_map: dict[str, list[float]] = {name: [] for name in bin_names}
+        for trial in range(9):
+            order = [bin_names[(trial + k) % len(bin_names)] for k in range(len(bin_names))]
+            for name in order:
+                p_out = tmp_dir / f"{name}_n1_out.bin"
+                w0 = time.perf_counter()
+                subprocess.check_call([str(bins[name]), str(in_n1_path), str(p_out)])
+                n1_wall_map[name].append((time.perf_counter() - w0) * 1e3)
+                n1_compute_map[name].append(read_output(p_out).compute_ms)
+
+        bench_entries: dict[str, dict[str, object]] = {}
+        raw_medians_ms: dict[str, float] = {}
+
+        for name in bin_names:
+            bpath = bins[name]
+            last_out = outputs[name]
+            c_arr = np.array(compute_ms_map[name], dtype=np.float64)
+            w_arr = np.array(wall_ms_map[name], dtype=np.float64)
             rel_sa = float(np.max(np.abs(last_out.total_sa - ref.total_sa) / np.maximum(ref.total_sa, 1.0)))
             max_ed0 = float(np.max(np.abs(last_out.euler_delta_p0 - ref.euler_delta_p0)))
             max_ev0 = float(np.max(np.abs(last_out.euler_vega_p0 - ref.euler_vega_p0)))
@@ -116,12 +151,18 @@ def main() -> int:
             assert scen_match and mask_match and last_out.alt_spec_hits == ref.alt_spec_hits
 
             med_ms = float(np.median(c_arr))
+            raw_medians_ms[name] = med_ms
+            tot_insns, neon_insns, packed_fp_insns = count_arm64_insns(bpath)
+
             entry: dict[str, object] = {
                 "binary_path": f"dist/{name}",
                 "binary_bytes": bpath.stat().st_size,
                 "sha256": sha256_file(bpath),
+                "total_insns": tot_insns,
+                "neon_insns": neon_insns,
+                "packed_fp_neon_insns": packed_fp_insns,
                 "cntfrq_hz": int(last_out.cntfrq_hz),
-                "median_compute_ticks": int(np.median(ticks_list)),
+                "median_compute_ticks": int(np.median(ticks_map[name])),
                 "median_compute_ms": round(med_ms, 4),
                 "min_compute_ms": round(float(np.min(c_arr)), 4),
                 "p25_compute_ms": round(float(np.percentile(c_arr, 25)), 4),
@@ -129,7 +170,9 @@ def main() -> int:
                 "p95_compute_ms": round(float(np.percentile(c_arr, 95)), 4),
                 "median_wall_ms": round(float(np.median(w_arr)), 4),
                 "portfolios_per_sec": round(n_portfolios / (med_ms / 1e3), 1),
-                "trials_compute_ms": [round(float(x), 4) for x in compute_ms_list],
+                "n1_median_compute_ms": round(float(np.median(n1_compute_map[name])), 4),
+                "n1_median_wall_ms": round(float(np.median(n1_wall_map[name])), 4),
+                "trials_compute_ms": [round(float(x), 4) for x in compute_ms_map[name]],
                 "parity_vs_python": {
                     "max_rel_total_sa": rel_sa,
                     "max_abs_euler_delta_p0": max_ed0,
@@ -142,61 +185,85 @@ def main() -> int:
                 },
             }
             if name == "frtbsbm_arm64":
-                tot_insns, neon_insns = count_arm64_insns(bpath)
-                entry["total_insns"] = tot_insns
-                entry["neon_insns"] = neon_insns
                 entry["dylib_count"] = 0
             bench_entries[name] = entry
             print(
                 f"  {name:<14s}: median={med_ms:7.3f} ms  min={entry['min_compute_ms']:7.3f} ms  "
                 f"wall={entry['median_wall_ms']:7.3f} ms  rate={entry['portfolios_per_sec']:10,.0f} port/s  "
-                f"rel_err={rel_sa:.2e}"
+                f"packed_fp={packed_fp_insns:3d}  rel_err={rel_sa:.2e}"
             )
 
-    arm_ms = float(bench_entries["frtbsbm_arm64"]["median_compute_ms"])
-    c_ms = float(bench_entries["frtbsbm_c"]["median_compute_ms"])
-    csimd_ms = float(bench_entries["frtbsbm_c_simd"]["median_compute_ms"])
+        # Also verify exact Euler identity on floored-bucket Portfolio 6083 via ARM64
+        p6083_batch = PortfolioBatch(
+            batch.risk_classes,
+            batch.s_delta[6083:6084], batch.s_vega[6083:6084],
+            batch.curv_v0[6083:6084], batch.curv_vup[6083:6084],
+            batch.curv_vdn[6083:6084], batch.curv_sdelta[6083:6084],
+            batch.rrao_exotic[6083:6084], batch.rrao_other[6083:6084],
+            batch.rrao_exotic_rw, batch.rrao_other_rw,
+        )
+        p6083_in = write_input(tmp_dir / "p6083_in.bin", p6083_batch)
+        p6083_out_p = tmp_dir / "p6083_out.bin"
+        subprocess.check_call([str(bins["frtbsbm_arm64"]), str(p6083_in), str(p6083_out_p)])
+        o6083 = read_output(p6083_out_p)
+        bs6083 = int(o6083.binding_scen[0])
+        true_d6083 = float(np.sum(o6083.rc_delta[0, :, bs6083]))
+        euler_d6083 = float(np.dot(p6083_batch.s_delta[0], o6083.euler_delta_p0))
+        rel_err_6083 = abs(euler_d6083 - true_d6083) / true_d6083
+        assert rel_err_6083 < 1e-13, f"Portfolio 6083 Euler error too large: {rel_err_6083}"
+
+    arm_ms = raw_medians_ms["frtbsbm_arm64"]
+    c_ms = raw_medians_ms["frtbsbm_c"]
+    csimd_ms = raw_medians_ms["frtbsbm_c_simd"]
 
     bench_receipt = {
-        "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "generated_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "hardware": {
             "cpu": cpu_brand(),
             "arch": platform.machine(),
             "os": f"{platform.system()} {platform.release()}",
         },
+        "benchmark_protocol": {
+            "order": "interleaved_rotating_3_way",
+            "algorithm_matched": True,
+            "symmetric_pretouch": True,
+            "n_warmup_per_binary": n_warmup,
+            "n_trials_per_binary": n_trials,
+        },
         "workload": {
             "n_portfolios": n_portfolios,
             "n_rc": 5,
-            "total_delta_rf": 160,
-            "total_vega_rf": 64,
-            "total_curv_rf": 40,
+            "total_delta_rf": total_d_rf,
+            "total_vega_rf": total_v_rf,
+            "total_curv_rf": total_c_rf,
             "input_bytes": in_bytes,
-            "n_warmup": n_warmup,
-            "n_trials": n_trials,
         },
         "python_reference": {
+            "runs": 1,
+            "timer": "time.perf_counter_ns",
             "compute_ms": round(py_compute_ms, 3),
             "wall_ms": round(py_wall_ms, 3),
             "portfolios_per_sec": round(n_portfolios / (py_compute_ms / 1e3), 1),
         },
         "binaries": bench_entries,
         "speedups": {
-            "arm64_vs_c_scalar": round(c_ms / arm_ms, 3),
-            "arm64_vs_c_simd": round(csimd_ms / arm_ms, 3),
+            "arm64_vs_c_scalar": round(c_ms / arm_ms, 4),
+            "arm64_vs_c_simd": round(csimd_ms / arm_ms, 4),
             "arm64_vs_python": round(py_compute_ms / arm_ms, 1),
-            "c_simd_vs_c_scalar": round(c_ms / csimd_ms, 3),
+            "c_simd_vs_c_scalar": round(c_ms / csimd_ms, 4),
         },
     }
     (RESULTS_DIR / "benchmark_receipt.json").write_text(
         json.dumps(bench_receipt, indent=2) + "\n", encoding="utf-8"
     )
     print(
-        f"SPEEDUPS: ARM64 vs C-scalar = {bench_receipt['speedups']['arm64_vs_c_scalar']:.2f}x | "
-        f"ARM64 vs C-NEON = {bench_receipt['speedups']['arm64_vs_c_simd']:.2f}x | "
+        f"SPEEDUPS (interleaved, 100% matched algo): "
+        f"ARM64 vs Scalar-C = {bench_receipt['speedups']['arm64_vs_c_scalar']:.2f}x | "
+        f"ARM64 vs Matched NEON-C = {bench_receipt['speedups']['arm64_vs_c_simd']:.2f}x | "
         f"ARM64 vs Python = {bench_receipt['speedups']['arm64_vs_python']:.1f}x"
     )
 
-    # 3. Build empirical FRTB-SBM receipt strictly from ARM64 output (verified == Python to 1e-14!)
+    # 3. Build empirical FRTB-SBM receipt strictly from ARM64 output (verified == Python to <=1e-13!)
     oa = outputs["frtbsbm_arm64"]
     dealer_rows = []
     for i, b in enumerate(dealers):
@@ -236,14 +303,13 @@ def main() -> int:
             "risk_classes": rc_breakdown,
         })
 
-    # Euler marginal attribution for Portfolio 0 (JPMorgan Chase Bank NA)
+    # Euler marginal attribution for Portfolio 0 (JPMorgan Chase Bank NA) — Delta & Vega only
     bs0 = int(oa.binding_scen[0])
     euler_d_contrib = batch.s_delta[0] * oa.euler_delta_p0
     euler_v_contrib = batch.s_vega[0] * oa.euler_vega_p0
     true_d0 = float(np.sum(oa.rc_delta[0, :, bs0]))
     true_v0 = float(np.sum(oa.rc_vega[0, :, bs0]))
 
-    # Aggregate Euler delta contributions by risk class
     rc_slices = [(0, 64), (64, 112), (112, 142), (142, 154), (154, 160)]
     euler_by_rc = {}
     for (a_i, b_i), rname in zip(rc_slices, RC_NAMES):
@@ -265,7 +331,8 @@ def main() -> int:
     spread_hi_lo_pct = 100.0 * (oa.sbm_scen[:, 2] - oa.sbm_scen[:, 0]) / np.maximum(oa.sbm_scen[:, 1], 1e-9)
 
     empirical_receipt = {
-        "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "generated_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "scope_note": "SBM (Delta+Vega+Curvature) + RRAO only; excludes MAR22 DRC and MAR21.58-71 CSR securitisations. Euler attribution covers Delta and Vega only.",
         "market_snapshot": {
             "as_of_date": mkt.as_of_date,
             "yields_pct": {str(k): v for k, v in mkt.yields_pct.items()},
@@ -281,6 +348,7 @@ def main() -> int:
         "dealers_q3_2026": dealer_rows,
         "euler_attribution_p0": {
             "bank": dealers[0].name,
+            "scope": "Delta and Vega only (excludes Curvature and RRAO)",
             "binding_scenario": SCEN_NAMES[bs0],
             "delta_true_m": round(true_d0, 6),
             "delta_euler_sum_m": round(float(np.sum(euler_d_contrib)), 6),
@@ -288,6 +356,9 @@ def main() -> int:
             "vega_true_m": round(true_v0, 6),
             "vega_euler_sum_m": round(float(np.sum(euler_v_contrib)), 6),
             "vega_euler_rel_err": abs(float(np.sum(euler_v_contrib)) - true_v0) / true_v0,
+            "floored_bucket_p6083_delta_true_m": round(true_d6083, 6),
+            "floored_bucket_p6083_euler_sum_m": round(euler_d6083, 6),
+            "floored_bucket_p6083_rel_err": rel_err_6083,
             "delta_by_risk_class_m": euler_by_rc,
             "top_15_delta_factors": top_factors,
         },
@@ -312,7 +383,7 @@ def main() -> int:
     (RESULTS_DIR / "empirical_receipt.json").write_text(
         json.dumps(empirical_receipt, indent=2) + "\n", encoding="utf-8"
     )
-    print(f"Wrote results/benchmark_receipt.json and results/empirical_receipt.json.")
+    print("Wrote results/benchmark_receipt.json and results/empirical_receipt.json.")
     return 0
 
 

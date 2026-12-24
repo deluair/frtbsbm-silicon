@@ -194,8 +194,8 @@ def make_benchmark_figure() -> None:
     ax.set_yticks(y_pos)
     ax.set_yticklabels(short_names, fontsize=9.2, color=TEXT_LIGHT)
     ax.invert_yaxis()
-    ax.set_xlabel("Standardized Market Risk Capital ($ Billions)", fontsize=9.5)
-    ax.set_title("A. Top 8 US Dealer Banks — MAR21 SBM + RRAO Capital", fontsize=11, fontweight="bold", pad=8)
+    ax.set_xlabel("MAR21 SBM + MAR23 RRAO Capital ($ Billions, excl. MAR22 DRC)", fontsize=9.3)
+    ax.set_title("A. Top 8 US Dealer Banks — MAR21 SBM + RRAO (excl. DRC)", fontsize=11, fontweight="bold", pad=8)
     ax.grid(axis="x", linestyle="--", linewidth=0.6)
     ax.set_xlim(0, max(sa_b) * 1.32)
     for i, (tot, pct) in enumerate(zip(sa_b, t1_pct)):
@@ -296,9 +296,9 @@ def make_benchmark_figure() -> None:
     sp = bench["speedups"]
 
     eng_labels = [
-        "Python / NumPy\nReference",
-        "Scalar C\n(-O3 no-vec)",
-        "NEON-C SIMD\n(-O3 arm_neon)",
+        "Python / NumPy\nReference (1 run)",
+        "Matched Scalar-C\n(-O3 no-vec)",
+        "Matched NEON-C\n(-O3 arm_neon, same algo)",
         f"Raw ARM64+NEON\n({bench['binaries']['frtbsbm_arm64']['binary_bytes']:,d} B, 0 dylibs)",
     ]
     vals = [py_ms, c_ms, cs_ms, arm_ms]
@@ -307,12 +307,12 @@ def make_benchmark_figure() -> None:
     ax.barh(y_b, vals, color=cols, height=0.56)
     ax.set_xscale("log")
     ax.set_yticks(y_b)
-    ax.set_yticklabels(eng_labels, fontsize=9.0, color=TEXT_LIGHT)
+    ax.set_yticklabels(eng_labels, fontsize=8.8, color=TEXT_LIGHT)
     ax.invert_yaxis()
-    ax.set_xlabel("Median Compute Time for 10,000 Portfolios (ms, log scale, CNTVCT_EL0)", fontsize=9.2)
-    ax.set_title("D. Apple Silicon Compute Benchmark (10k Portfolios, Exact Parity)", fontsize=11, fontweight="bold", pad=8)
+    ax.set_xlabel("10k-Portfolio Compute Time (ms, log scale; native CNTVCT_EL0 median, Py 1-run)", fontsize=8.8)
+    ax.set_title("D. Apple Silicon Compute Benchmark (Interleaved, Matched Algo, <=1e-13 Rel. Err)", fontsize=10.5, fontweight="bold", pad=8)
     ax.grid(axis="x", which="both", linestyle="--", linewidth=0.55)
-    ax.set_xlim(1.0, py_ms * 4.5)
+    ax.set_xlim(1.0, py_ms * 5.2)
 
     ann = [
         f"{py_ms:,.1f} ms (1.0x)",

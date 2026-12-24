@@ -14,8 +14,9 @@ import hashlib
 import json
 import sys
 import time
+import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -159,11 +160,24 @@ def sha256_file(path: Path) -> tuple[int, str]:
     return size, h.hexdigest()
 
 
-def fetch_one(name: str, meta: dict[str, str], force: bool) -> tuple[str, int, str]:
+def fetch_one(
+    name: str,
+    meta: dict[str, str],
+    force: bool,
+    pinned_files: dict[str, dict[str, object]] | None = None,
+) -> tuple[str, int, str, bool]:
     dst = RAW_DIR / name
     if dst.exists() and not force:
         size, digest = sha256_file(dst)
-        return name, size, digest
+        if pinned_files is not None:
+            pin = pinned_files.get(name)
+            if pin is None or size != pin.get("bytes") or digest != pin.get("sha256"):
+                raise RuntimeError(
+                    f"Integrity mismatch for existing local file {name} vs pinned data/manifest.json "
+                    f"(got {size} B {digest[:16]}...). Refusing to bless tampered file; "
+                    f"run --refresh explicitly to re-download from official primary URLs."
+                )
+        return name, size, digest, False
 
     last_err: Exception | None = None
     for attempt in range(3):
@@ -188,8 +202,8 @@ def fetch_one(name: str, meta: dict[str, str], force: bool) -> tuple[str, int, s
             tmp = dst.with_suffix(dst.suffix + ".tmp")
             tmp.write_bytes(payload)
             tmp.replace(dst)
-            return name, len(payload), sha256_bytes(payload)
-        except Exception as exc:
+            return name, len(payload), sha256_bytes(payload), True
+        except (OSError, urllib.error.URLError, ValueError, RuntimeError) as exc:
             last_err = exc
             time.sleep(1.0 * (attempt + 1))
     raise RuntimeError(f"Failed to fetch {name}: {last_err}")
@@ -204,25 +218,49 @@ def do_download(force: bool) -> int:
         print(f"ERROR: unexpected extra files in data/raw/: {sorted(extras)}", file=sys.stderr)
         return 2
 
+    pinned_files: dict[str, dict[str, object]] | None = None
+    if MANIFEST_PATH.is_file() and not force:
+        try:
+            existing_manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+            if isinstance(existing_manifest.get("files"), dict):
+                pinned_files = existing_manifest["files"]
+        except (OSError, ValueError) as exc:
+            print(f"ERROR: existing data/manifest.json is unreadable: {exc}", file=sys.stderr)
+            return 3
+
     records: dict[str, dict[str, object]] = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-        futs = {pool.submit(fetch_one, name, meta, force): name for name, meta in SOURCES.items()}
-        for fut in concurrent.futures.as_completed(futs):
-            name, size, digest = fut.result()
-            meta = SOURCES[name]
-            records[name] = {
-                "path": f"data/raw/{name}",
-                "bytes": size,
-                "sha256": digest,
-                "url": meta["url"],
-                "source": meta["source"],
-                "category": meta["category"],
+    any_downloaded = False
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            futs = {
+                pool.submit(fetch_one, name, meta, force, pinned_files): name
+                for name, meta in SOURCES.items()
             }
-            print(f"  [OK] {name:<28s} {size:>10,d} B  {digest[:16]}...")
+            for fut in concurrent.futures.as_completed(futs):
+                name, size, digest, downloaded = fut.result()
+                any_downloaded = any_downloaded or downloaded
+                meta = SOURCES[name]
+                records[name] = {
+                    "path": f"data/raw/{name}",
+                    "bytes": size,
+                    "sha256": digest,
+                    "url": meta["url"],
+                    "source": meta["source"],
+                    "category": meta["category"],
+                }
+                tag = "DL" if downloaded else "OK"
+                print(f"  [{tag}] {name:<28s} {size:>10,d} B  {digest[:16]}...")
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 3
+
+    if not force and pinned_files is not None and not any_downloaded and frozenset(pinned_files.keys()) == EXPECTED_FILES:
+        print(f"All {len(records)} pinned primary files already verified; manifest unchanged.")
+        return 0
 
     manifest = {
         "schema_version": 1,
-        "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "generated_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "expected_file_count": len(EXPECTED_FILES),
         "files": {k: records[k] for k in sorted(records)},
     }
@@ -242,7 +280,7 @@ def do_verify() -> int:
 
     try:
         manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
-    except Exception as exc:
+    except (OSError, ValueError) as exc:
         print(f"FAIL: cannot parse data/manifest.json: {exc}", file=sys.stderr)
         return 1
 

@@ -35,7 +35,38 @@ def test_fetch_verify_readonly_and_exact() -> None:
 def test_fetch_cli_mutually_exclusive() -> None:
     for bad_args in ([], ["--download", "--verify"], ["--refresh", "--verify"], ["--download", "--refresh"]):
         r = subprocess.run([sys.executable, str(FETCH), *bad_args], capture_output=True, text=True, check=False)
-        assert r.returncode != 0
+        assert r.returncode == 2
+
+
+def test_fetch_download_refuses_tampered_local_file(tmp_path: Path) -> None:
+    """--download must fail closed and never bless a tampered file under the pinned manifest."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("fetch_data_mod", FETCH)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    raw_copy = tmp_path / "raw"
+    raw_copy.mkdir()
+    manifest_copy = tmp_path / "manifest.json"
+    manifest_copy.write_bytes(MANIFEST.read_bytes())
+    for p in RAW_DIR.iterdir():
+        (raw_copy / p.name).write_bytes(p.read_bytes())
+
+    # Tamper with one file
+    (raw_copy / "fred_sp500.csv").write_text("tampered,data\n", encoding="utf-8")
+    orig_raw, orig_man = mod.RAW_DIR, mod.MANIFEST_PATH
+    try:
+        mod.RAW_DIR = raw_copy
+        mod.MANIFEST_PATH = manifest_copy
+        rc = mod.do_download(force=False)
+        assert rc == 3
+        # Manifest must remain untouched!
+        assert manifest_copy.read_bytes() == MANIFEST.read_bytes()
+    finally:
+        mod.RAW_DIR = orig_raw
+        mod.MANIFEST_PATH = orig_man
 
 
 def test_pinned_primary_sources_contents() -> None:

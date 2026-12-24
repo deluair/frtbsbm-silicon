@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
+import resource
+import signal
 import struct
 import subprocess
 from pathlib import Path
@@ -82,7 +85,10 @@ def test_exact_exit_codes_io_and_aliasing(binary: Path, tmp_path: Path) -> None:
     valid.write_bytes(_tiny_valid_bytes())
     assert subprocess.run([str(binary), str(valid), str(tmp_path / "no_dir" / "o.bin")], check=False).returncode == 4
 
-    # rc == 6: TOCTOU-free aliasing guard (direct path AND symlink!) — MUST NOT TRUNCATE INPUT!
+    # rc == 5: character device output (/dev/null) rejected at output fstat guard
+    assert subprocess.run([str(binary), str(valid), "/dev/null"], check=False).returncode == 5
+
+    # rc == 6: TOCTOU-free aliasing guard (direct path, symlink, AND hard link!) — MUST NOT TRUNCATE INPUT!
     sha_before = hashlib.sha256(valid.read_bytes()).hexdigest()
     assert subprocess.run([str(binary), str(valid), str(valid)], check=False).returncode == 6
     assert hashlib.sha256(valid.read_bytes()).hexdigest() == sha_before
@@ -91,6 +97,33 @@ def test_exact_exit_codes_io_and_aliasing(binary: Path, tmp_path: Path) -> None:
     sym.symlink_to(valid)
     assert subprocess.run([str(binary), str(valid), str(sym)], check=False).returncode == 6
     assert hashlib.sha256(valid.read_bytes()).hexdigest() == sha_before
+
+    hlink = tmp_path / "alias_hard.bin"
+    os.link(valid, hlink)
+    assert subprocess.run([str(binary), str(valid), str(hlink)], check=False).returncode == 6
+    assert hashlib.sha256(valid.read_bytes()).hexdigest() == sha_before
+
+    # rc == 7: ftruncate(out_fd, 0) failure on non-truncatable pipe (/dev/fd/1 with piped stdout)
+    r7 = subprocess.run([str(binary), str(valid), "/dev/fd/1"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    assert r7.returncode == 7
+
+    # rc == 8: short read / premature EOF on /dev/fd/0 when stdin regular file is seeked to EOF
+    with valid.open("rb") as fh:
+        fh.seek(0, os.SEEK_END)
+        r8 = subprocess.run([str(binary), "/dev/fd/0", str(tmp_path / "r8_out.bin")], stdin=fh, check=False)
+    assert r8.returncode == 8
+
+    # rc == 15: write() failure under RLIMIT_FSIZE == 0 with SIGXFSZ ignored -> EFBIG
+    def _limit_fsize() -> None:
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
+
+    r15 = subprocess.run(
+        [str(binary), str(valid), str(tmp_path / "r15_out.bin")],
+        preexec_fn=_limit_fsize,
+        check=False,
+    )
+    assert r15.returncode == 15
 
 
 @pytest.mark.parametrize("binary", BINARIES, ids=lambda p: p.name)
@@ -151,8 +184,49 @@ def test_exact_exit_codes_malformed_domain_and_overflow(binary: Path, tmp_path: 
     m = bytearray(base); struct.pack_into("<d", m, 200, -5.0)   # negative rrao_exotic
     assert _run_mut(bytes(m)) == 13
 
-    # rc == 14: Post-compute output finiteness guard (finite 1e200 inputs overflow WS^2 to +Inf!)
+    # rc == 14: Post-compute output finiteness guard:
+    # (a) single finite 1e200 input overflowing WS^2 to +Inf
     m = bytearray(base)
     struct.pack_into("<d", m, 128, 1.0)    # rw = 1.0
     struct.pack_into("<d", m, 184, 1e200)  # finite s_0 -> WS^2 = 1e400 -> +Inf!
     assert _run_mut(bytes(m)) == 14
+
+    # (b) opposing finite Delta inputs +-1e200 (diag=+Inf, off=-Inf -> q=NaN MUST NOT become 0!)
+    m = bytearray(base)
+    struct.pack_into("<d", m, 128, 1.0)     # rw[0] = 1.0
+    struct.pack_into("<d", m, 136, 1.0)     # rw[1] = 1.0
+    struct.pack_into("<d", m, 184, 1e200)   # s[0] = +1e200
+    struct.pack_into("<d", m, 192, -1e200)  # s[1] = -1e200
+    assert _run_mut(bytes(m)) == 14
+
+    # (c) opposing finite Curvature shocks (-1e200, +1e199) and (-1e250, +1e100 -> -Inf) -> MUST exit 14!
+    dummy_d = BucketSpec(1, np.array([0.0]), np.array([[1.0]]))
+    curv_b = BucketSpec(2, np.ones(2), np.array([[1.0, 0.5], [0.5, 1.0]]))
+    rc_curv = RiskClassSpec("CURV_OVF", [dummy_d], np.array([[1.0]]), [], np.zeros((0, 0)), [curv_b], np.array([[1.0]]))
+    for vup_vals in ([1e200, -1e199], [1e250, -1e100]):
+        cb = PortfolioBatch(
+            [rc_curv], np.zeros((1, 1)), np.zeros((1, 0)),
+            np.zeros((1, 2)), np.array([vup_vals]), np.zeros((1, 2)), np.zeros((1, 2)),
+            np.zeros(1), np.zeros(1),
+        )
+        assert _run_mut(encode_input(cb)) == 14
+
+    # Non-destructive failure: pre-existing output file MUST NOT be truncated or mutated on rc 9..14!
+    sentinel = b"EXISTING_OUTPUT_SENTINEL_DO_NOT_TRUNCATE"
+    outp.write_bytes(sentinel)
+    m_bad_magic = bytearray(base); m_bad_magic[0:8] = b"BADMAGIC"
+    assert _run_mut(bytes(m_bad_magic)) == 9
+    assert outp.read_bytes() == sentinel
+    m_ovf = bytearray(base); struct.pack_into("<d", m_ovf, 128, 1.0); struct.pack_into("<d", m_ovf, 184, 1e200)
+    assert _run_mut(bytes(m_ovf)) == 14
+    assert outp.read_bytes() == sentinel
+
+
+def test_exit_code_16_close_guard_verified_in_disassembly_and_c() -> None:
+    """Verify rc == 16 (close(2) failure, unreachable on healthy local APFS) in C & ARM64 disassembly."""
+    common_src = (ROOT / "c" / "frtbsbm_common.h").read_text(encoding="utf-8")
+    assert "if (r1 != 0 || r2 != 0) return 16;" in common_src
+
+    dis = subprocess.check_output(["otool", "-tV", str(ARM64_BIN)], text=True)
+    # Confirm exit_16 syscall sequence: mov w0, #0x10; mov w16, #0x1; svc #0x80
+    assert re.search(r"mov\s+x0,\s+#0x10\s*\n[^\n]*mov\s+x16,\s+#0x1\s*\n[^\n]*svc\s+#0x80", dis)

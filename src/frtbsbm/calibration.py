@@ -121,7 +121,7 @@ def csr_inter_bucket_gamma(b: int, c: int) -> float:
 
 
 # ---------------------------------------------------------------------------
-# MAR21.72-21.79 Tables 9-10: Delta Equity buckets 1-13
+# MAR21.72-21.80 Tables 9-10: Delta Equity buckets 1-13
 # ---------------------------------------------------------------------------
 EQUITY_DELTA_RW: dict[int, float] = {
     1: 0.55,   # Large EM Consumer/Health
@@ -141,7 +141,7 @@ EQUITY_DELTA_RW: dict[int, float] = {
 
 
 def equity_intra_bucket_rho(bucket: int) -> float:
-    """MAR21.76 intra-bucket spot correlation."""
+    """MAR21.78 intra-bucket spot correlation."""
     if 1 <= bucket <= 4:
         return 0.15
     if 5 <= bucket <= 8:
@@ -156,7 +156,7 @@ def equity_intra_bucket_rho(bucket: int) -> float:
 
 
 def equity_inter_bucket_gamma(b: int, c: int) -> float:
-    """MAR21.78-21.79 inter-bucket correlation."""
+    """MAR21.80 inter-bucket correlation."""
     if b == c:
         return 1.0
     if b == 11 or c == 11:

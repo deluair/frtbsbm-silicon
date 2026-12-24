@@ -123,6 +123,7 @@ WS_LANE_RECS = 0x1A0    # 4 * 8 = 32 bytes
 WS_LANE_MASKS = 0x1C0   # 4 * 8 = 32 bytes
 WS_LANE_BEST_S = 0x1E0  # 4 * 8 = 32 bytes (binding_scen per lane)
 WS_BATCH_ALT_ANY = 0x200  # non-zero if any MAR21.4(5)(b) triggered in current batch
+WS_C_RW_DN = 0x208        # pointer to curv_rw_dn (MAR21.99 FAQ2)
 WS_STAT_IN = 0x280      # 144 bytes
 WS_STAT_OUT = 0x320     # 144 bytes
 WS_GD_OFF = 0x400       # 16 * 8 = 128 bytes
@@ -166,6 +167,12 @@ WS_D_KB_SAVE = 0x68000    # 0x18000 bytes (4*16*3*64*8)
 WS_D_SEFF_SAVE = 0x80000  # 0x18000 bytes
 WS_V_KB_SAVE = 0x98000    # 0x18000 bytes
 WS_V_SEFF_SAVE = 0xB0000  # 0x18000 bytes
+
+# L1-hot per-bucket 3-scenario 4-portfolio K_b: kb4[b_glob][3][4] = 96 B per bucket!
+# Contiguous L (+0), M (+32), H (+64) eliminates 16 KiB L1D set-aliasing!
+# 512 * 96 = 49,152 B = 0xC000 each
+WS_D_KB4_ALL = 0xC8000    # 0xC8000..0xD4000
+WS_V_KB4_ALL = 0xD4000    # 0xD4000..0xE0000
 
 
 def emit_syscall(a: Asm, num: int) -> None:
@@ -485,7 +492,7 @@ def emit_validate_parse(a: Asm) -> None:
     a.ldr_uoff(1, 21, WS_TOT_V_RF)
     a.ldr_uoff(2, 21, WS_TOT_C_RF)
     a.add_reg(26, 0, 1)
-    a.add_reg(26, 26, 2)
+    a.add_reg(26, 26, 2, lsl=1)  # rw_elems = d + v + 2*c (curv_rw_up + curv_rw_dn)
     a.add_reg(3, 0, 1)
     a.add_reg(3, 3, 2, lsl=2)
     a.add_imm(3, 3, 2)
@@ -511,6 +518,8 @@ def emit_validate_parse(a: Asm) -> None:
     a.add_reg(12, 11, 1, lsl=3)
     a.str_uoff(12, 21, WS_C_RW)
     a.add_reg(13, 12, 2, lsl=3)
+    a.str_uoff(13, 21, WS_C_RW_DN)
+    a.add_reg(13, 13, 2, lsl=3)
     a.str_uoff(13, 21, WS_RHO_POOL)
     a.add_reg(14, 13, 25, lsl=3)
     a.str_uoff(14, 21, WS_GD_POOL)
@@ -762,8 +771,9 @@ def emit_eval_dv4_rc(a: Asm) -> None:
     a.add_reg(12, 12, 6, lsl=5)   # ws4_rc_base
     a.add_imm_any(13, 21, WS_D_SB4_ALL)
     a.add_reg(13, 13, 4, lsl=5)   # sb4_rc_base
-    a.add_imm_any(14, 21, WS_D_KBO4_ALL)
-    a.add_reg(14, 14, 4, lsl=5)   # kbo4_rc_base
+    a.add_imm_any(14, 21, WS_D_KB4_ALL)
+    a.movz(15, 96)
+    a.madd(14, 4, 15, 14)         # kb4_rc_base (96 B per bucket: L=+0, M=+32, H=+64)
     a.b("dv4_setup_dn")
 
     a.label("dv4_setup_v")
@@ -787,8 +797,9 @@ def emit_eval_dv4_rc(a: Asm) -> None:
     a.add_reg(12, 12, 6, lsl=5)
     a.add_imm_any(13, 21, WS_V_SB4_ALL)
     a.add_reg(13, 13, 4, lsl=5)
-    a.add_imm_any(14, 21, WS_V_KBO4_ALL)
-    a.add_reg(14, 14, 4, lsl=5)
+    a.add_imm_any(14, 21, WS_V_KB4_ALL)
+    a.movz(15, 96)
+    a.madd(14, 4, 15, 14)         # kb4_rc_base (96 B per bucket)
 
     a.label("dv4_setup_dn")
     a.cbz(5, "dv4_epilogue")
@@ -800,7 +811,7 @@ def emit_eval_dv4_rc(a: Asm) -> None:
     a.str_uoff(11, SP, 56, rn_is_sp=True)  # sens_byte_off
     a.str_uoff(12, SP, 64, rn_is_sp=True)  # ws4_rc_base
     a.str_uoff(13, SP, 72, rn_is_sp=True)  # sb4_rc_base
-    a.str_uoff(14, SP, 80, rn_is_sp=True)  # kbo4_rc_base
+    a.str_uoff(14, SP, 80, rn_is_sp=True)  # kb4_L_rc_base
 
     a.ldr_f64_const(28, 2.0)
     a.dup_2d_d0(28, 28)
@@ -833,12 +844,11 @@ def emit_eval_dv4_rc(a: Asm) -> None:
     a.add_reg(13, 13, 14)
 
     # Pure FP/NEON 2-RF-at-a-time 128-bit load + zip1/zip2 transpose -> WS_BATCH_WS4!
+    # Separate standard path (no dead fabs/fadd!) vs OTHER_BUCKET path!
     a.eor_16b(16, 16, 16)   # sb01
     a.eor_16b(17, 17, 17)   # sb23
     a.eor_16b(18, 18, 18)   # diag01
     a.eor_16b(19, 19, 19)   # diag23
-    a.eor_16b(20, 20, 20)   # abs01
-    a.eor_16b(21, 21, 21)   # abs23
 
     a.ldr_uoff(3, SP, 64, rn_is_sp=True)
     a.add_reg(3, 3, 24, lsl=5)   # ws4_bkt_base (also kept in x15 for quad form!)
@@ -846,6 +856,9 @@ def emit_eval_dv4_rc(a: Asm) -> None:
     a.add_reg(4, 26, 24, lsl=3)  # rw_ptr
     a.mov_reg(5, 1)              # k_rem = m
 
+    a.cbnz(2, "dv4_ws_oth_init")
+
+    # Standard bucket (96%): skip dead fabs/abs_sum!
     a.label("dv4_ws2_lp")
     a.cmp_imm(5, 2)
     a.b_cond("lo", "dv4_ws1_chk")
@@ -866,25 +879,17 @@ def emit_eval_dv4_rc(a: Asm) -> None:
     a.stp_q_post(2, 3, 3, 32)
     a.fadd_2d(16, 16, 0)
     a.fadd_2d(17, 17, 1)
-    a.fadd_2d(16, 16, 2)
-    a.fadd_2d(17, 17, 3)
     a.fmla_2d(18, 0, 0)
     a.fmla_2d(19, 1, 1)
+    a.fadd_2d(16, 16, 2)
+    a.fadd_2d(17, 17, 3)
     a.fmla_2d(18, 2, 2)
     a.fmla_2d(19, 3, 3)
-    a.fabs_2d(4, 0)
-    a.fabs_2d(5, 1)
-    a.fadd_2d(20, 20, 4)
-    a.fadd_2d(21, 21, 5)
-    a.fabs_2d(4, 2)
-    a.fabs_2d(5, 3)
-    a.fadd_2d(20, 20, 4)
-    a.fadd_2d(21, 21, 5)
     a.sub_imm(5, 5, 2)
     a.b("dv4_ws2_lp")
 
     a.label("dv4_ws1_chk")
-    a.cbz(5, "dv4_ws_dn")
+    a.cbz(5, "dv4_ws_std_dn")
     a.ldr_d_post(6, 4, 8)
     a.ldr_d_post(8, 10, 8)
     a.ldr_d_post(9, 11, 8)
@@ -899,87 +904,143 @@ def emit_eval_dv4_rc(a: Asm) -> None:
     a.fadd_2d(17, 17, 1)
     a.fmla_2d(18, 0, 0)
     a.fmla_2d(19, 1, 1)
+
+    a.label("dv4_ws_std_dn")
+    a.ldr_uoff(6, SP, 72, rn_is_sp=True)
+    a.add_reg(6, 6, 23, lsl=5)
+    a.stp_q_off(16, 17, 6, 0)
+    # Fast path for single-RF buckets (m == 1, e.g. all 6 FX buckets): K_b = |ws| (0 fsqrt!)
+    a.cmp_imm(1, 1)
+    a.b_cond("ne", "dv4_quad_form")
+    a.fabs_2d(0, 16)
+    a.fabs_2d(1, 17)
+    a.ldr_uoff(6, SP, 80, rn_is_sp=True)
+    a.movz(7, 96)
+    a.madd(6, 23, 7, 6)
+    a.stp_q_off(0, 1, 6, 0)
+    a.stp_q_off(0, 1, 6, 32)
+    a.stp_q_off(0, 1, 6, 64)
+    a.b("dv4_bkt_next")
+
+    # OTHER_BUCKET path: compute abs_sum and store to kb4[bi][L/M/H] (contiguous 96 B)
+    a.label("dv4_ws_oth_init")
+    a.eor_16b(20, 20, 20)
+    a.eor_16b(21, 21, 21)
+    a.label("dv4_wso_lp")
+    a.cbz(5, "dv4_wso_dn")
+    a.ldr_d_post(6, 4, 8)
+    a.ldr_d_post(8, 10, 8)
+    a.ldr_d_post(9, 11, 8)
+    a.ldr_d_post(10, 12, 8)
+    a.ldr_d_post(11, 13, 8)
+    a.zip1_2d(0, 8, 9)
+    a.zip1_2d(1, 10, 11)
+    a.fmul_2d_elem(0, 0, 6, 0)
+    a.fmul_2d_elem(1, 1, 6, 0)
+    a.stp_q_post(0, 1, 3, 32)
+    a.fadd_2d(16, 16, 0)
+    a.fadd_2d(17, 17, 1)
     a.fabs_2d(4, 0)
     a.fabs_2d(5, 1)
     a.fadd_2d(20, 20, 4)
     a.fadd_2d(21, 21, 5)
-
-    a.label("dv4_ws_dn")
-    # Store sb4[bi][0..3] into L1-hot sb4_rc_base
+    a.sub_imm(5, 5, 1)
+    a.b("dv4_wso_lp")
+    a.label("dv4_wso_dn")
     a.ldr_uoff(6, SP, 72, rn_is_sp=True)
     a.add_reg(6, 6, 23, lsl=5)
     a.stp_q_off(16, 17, 6, 0)
-
-    a.cbz(2, "dv4_quad_form")
-    # OTHER_BUCKET: save abs_sum into kbo4_rc_base and KB4_L/M/H
     a.ldr_uoff(6, SP, 80, rn_is_sp=True)
-    a.add_reg(6, 6, 23, lsl=5)
+    a.movz(7, 96)
+    a.madd(6, 23, 7, 6)
     a.stp_q_off(20, 21, 6, 0)
-    for kb_off in (WS_KB4_L, WS_KB4_M, WS_KB4_H):
-        a.add_imm_any(6, 21, kb_off)
-        a.add_reg(6, 6, 23, lsl=5)
-        a.stp_q_off(20, 21, 6, 0)
+    a.stp_q_off(20, 21, 6, 32)
+    a.stp_q_off(20, 21, 6, 64)
     a.b("dv4_bkt_next")
 
     # ------------------------------------------------------------------
-    # HOTTEST INNER KERNEL: Fused 3-Scenario x 4-Portfolio Upper-Triangle
-    # x15 = ws4_bkt_base
+    # HOTTEST INNER KERNEL: 2-Row i-Blocked 3-Scenario x 4-Portfolio Upper-Triangle
+    # Processes rows (i, i+1) simultaneously: loads ws4[j] ONCE for both rows
+    # (halving L1D ws4 bandwidth) and pins 12 FP64 accumulators (v16,v17,v20..v23
+    # + v24..v27,v30,v31) across all 32 NEON registers with zero spills!
     # ------------------------------------------------------------------
     a.label("dv4_quad_form")
-    a.eor_16b(16, 16, 16)
-    a.eor_16b(17, 17, 17)
-    a.eor_16b(20, 20, 20)
-    a.eor_16b(21, 21, 21)
-    a.eor_16b(22, 22, 22)
-    a.eor_16b(23, 23, 23)
+    for vr in (16, 17, 20, 21, 22, 23, 24, 25, 26, 27, 30, 31):
+        a.eor_16b(vr, vr, vr)
 
     a.add_imm_any(3, 21, WS_BKT_TRI_OFF)
     a.ldr_reg_lsl3(3, 3, 27)
     a.ldr_uoff(4, 21, WS_RHO_TRI)
-    a.add_reg(4, 4, 3)
-    a.mov_reg(5, 15)              # ws4_i cursor
-    a.movz(6, 0)                  # i = 0
-    a.label("dv4_i_lp")
+    a.add_reg(4, 4, 3)            # x4 = rho_tri cursor for row i
+    a.mov_reg(5, 15)              # x5 = ws4[i] cursor
+    a.movz(6, 0)                  # x6 = i
+    a.movz(11, 24)                # triple byte stride = 24
+
+    a.label("dv4_i2_lp")
+    a.add_imm(7, 6, 3)
+    a.cmp_reg(7, 1)
+    a.b_cond("hi", "dv4_i1_tail")
+    # rem_j = m - (i + 2) >= 1; row i has (rem_j + 1) triples -> row i+1 at x4 + (rem_j+1)*24
+    a.add_imm(7, 6, 2)
+    a.sub_reg(9, 1, 7)            # x9 = rem_j >= 1
+    a.add_imm(12, 9, 1)           # len_i = rem_j + 1
+    a.madd(10, 12, 11, 4)         # x10 = rho_tri cursor for row i+1
+    a.ldp_q_off(0, 1, 5, 0)       # ws4[i]
+    a.ldp_q_off(8, 9, 5, 32)      # ws4[i+1]
+
+    # Single (i, i+1) pair (advances x4 to (i, i+2))
+    a.ldr_q_post(10, 4, 16)
+    a.ldr_d_post(11, 4, 8)
+    a.fmul_2d(4, 0, 8)
+    a.fmul_2d(5, 1, 9)
+    a.fmla_2d_elem(16, 4, 10, 0)
+    a.fmla_2d_elem(17, 5, 10, 0)
+    a.fmla_2d_elem(20, 4, 10, 1)
+    a.fmla_2d_elem(21, 5, 10, 1)
+    a.fmla_2d_elem(22, 4, 11, 0)
+    a.fmla_2d_elem(23, 5, 11, 0)
+
+    # Shared j = i+2 .. m-1 loop: load ws4[j] ONCE for both row i and row i+1!
+    a.add_imm(8, 5, 64)
+    a.label("dv4_i2_j_lp")
+    a.ldp_q_post(2, 3, 8, 32)     # ws4[j] (reused by both rows!)
+    a.ldr_q_post(10, 4, 16)       # rho_tri[i, j] L,M
+    a.ldr_d_post(11, 4, 8)        # rho_tri[i, j] H
+    a.ldr_q_post(12, 10, 16)      # rho_tri[i+1, j] L,M
+    a.ldr_d_post(13, 10, 8)       # rho_tri[i+1, j] H
+    a.fmul_2d(4, 0, 2)
+    a.fmul_2d(5, 1, 3)
+    a.fmul_2d(6, 8, 2)
+    a.fmul_2d(7, 9, 3)
+    a.fmla_2d_elem(16, 4, 10, 0)
+    a.fmla_2d_elem(17, 5, 10, 0)
+    a.fmla_2d_elem(20, 4, 10, 1)
+    a.fmla_2d_elem(21, 5, 10, 1)
+    a.fmla_2d_elem(22, 4, 11, 0)
+    a.fmla_2d_elem(23, 5, 11, 0)
+    a.fmla_2d_elem(24, 6, 12, 0)
+    a.fmla_2d_elem(25, 7, 12, 0)
+    a.fmla_2d_elem(26, 6, 12, 1)
+    a.fmla_2d_elem(27, 7, 12, 1)
+    a.fmla_2d_elem(30, 6, 13, 0)
+    a.fmla_2d_elem(31, 7, 13, 0)
+    a.sub_imm(9, 9, 1)
+    a.cbnz(9, "dv4_i2_j_lp")
+
+    a.mov_reg(4, 10)              # x10 now points directly to row i+2!
+    a.add_imm(5, 5, 64)
+    a.add_imm(6, 6, 2)
+    a.b("dv4_i2_lp")
+
+    # At most 1 final pair (m-2, m-1) when m is even!
+    a.label("dv4_i1_tail")
     a.add_imm(7, 6, 1)
     a.cmp_reg(7, 1)
     a.b_cond("hs", "dv4_qf_done")
     a.ldp_q_off(0, 1, 5, 0)
-    a.add_imm(8, 5, 32)
-    a.sub_reg(9, 1, 7)
-
-    a.label("dv4_j2_lp")
-    a.cmp_imm(9, 2)
-    a.b_cond("lo", "dv4_j1_chk")
-    a.ldp_q_post(2, 3, 8, 32)
-    a.ldr_q_post(10, 4, 16)
-    a.ldr_d_post(11, 4, 8)
-    a.fmul_2d(4, 0, 2)
-    a.fmul_2d(5, 1, 3)
-    a.ldp_q_post(12, 13, 8, 32)
-    a.ldr_q_post(14, 4, 16)
-    a.ldr_d_post(15, 4, 8)
-    a.fmul_2d(6, 0, 12)
-    a.fmul_2d(7, 1, 13)
-    a.fmla_2d_elem(16, 4, 10, 0)
-    a.fmla_2d_elem(17, 5, 10, 0)
-    a.fmla_2d_elem(20, 4, 10, 1)
-    a.fmla_2d_elem(21, 5, 10, 1)
-    a.fmla_2d_elem(22, 4, 11, 0)
-    a.fmla_2d_elem(23, 5, 11, 0)
-    a.fmla_2d_elem(16, 6, 14, 0)
-    a.fmla_2d_elem(17, 7, 14, 0)
-    a.fmla_2d_elem(20, 6, 14, 1)
-    a.fmla_2d_elem(21, 7, 14, 1)
-    a.fmla_2d_elem(22, 6, 15, 0)
-    a.fmla_2d_elem(23, 7, 15, 0)
-    a.sub_imm(9, 9, 2)
-    a.b("dv4_j2_lp")
-
-    a.label("dv4_j1_chk")
-    a.cbz(9, "dv4_i_next")
-    a.ldp_q_post(2, 3, 8, 32)
-    a.ldr_q_post(10, 4, 16)
-    a.ldr_d_post(11, 4, 8)
+    a.ldp_q_off(2, 3, 5, 32)
+    a.ldr_q_uoff(10, 4, 0)
+    a.ldr_d_uoff(11, 4, 16)
     a.fmul_2d(4, 0, 2)
     a.fmul_2d(5, 1, 3)
     a.fmla_2d_elem(16, 4, 10, 0)
@@ -988,29 +1049,32 @@ def emit_eval_dv4_rc(a: Asm) -> None:
     a.fmla_2d_elem(21, 5, 10, 1)
     a.fmla_2d_elem(22, 4, 11, 0)
     a.fmla_2d_elem(23, 5, 11, 0)
-
-    a.label("dv4_i_next")
-    a.add_imm(5, 5, 32)
-    a.add_imm(6, 6, 1)
-    a.b("dv4_i_lp")
 
     a.label("dv4_qf_done")
-    for off0, off1, kb_off in (
-        (16, 17, WS_KB4_L),
-        (20, 21, WS_KB4_M),
-        (22, 23, WS_KB4_H),
-    ):
+    # Merge dual accumulator banks
+    a.fadd_2d(16, 16, 24)
+    a.fadd_2d(17, 17, 25)
+    a.fadd_2d(20, 20, 26)
+    a.fadd_2d(21, 21, 27)
+    a.fadd_2d(22, 22, 30)
+    a.fadd_2d(23, 23, 31)
+    a.ldr_uoff(6, SP, 80, rn_is_sp=True)
+    a.movz(7, 96)
+    a.madd(6, 23, 7, 6)
+    for s_idx, (off0, off1) in enumerate(((16, 17), (20, 21), (22, 23))):
         a.mov_16b(0, 18)
         a.mov_16b(1, 19)
         a.fmla_2d(0, off0, 28)
         a.fmla_2d(1, off1, 28)
+        a.fsub_2d(2, 0, 0)
+        a.fsub_2d(3, 1, 1)
         a.fmax_2d(0, 0, 29)
         a.fmax_2d(1, 1, 29)
+        a.fadd_2d(0, 0, 2)
+        a.fadd_2d(1, 1, 3)
         a.fsqrt_2d(0, 0)
         a.fsqrt_2d(1, 1)
-        a.add_imm_any(6, 21, kb_off)
-        a.add_reg(6, 6, 23, lsl=5)
-        a.stp_q_off(0, 1, 6, 0)
+        a.stp_q_off(0, 1, 6, s_idx * 32)
 
     a.label("dv4_bkt_next")
     a.add_reg(24, 24, 1)
@@ -1055,27 +1119,23 @@ def emit_eval_dv4_rc(a: Asm) -> None:
     a.add_reg(8, 6, 4, lsl=3)              # x8 = gamma_M
     a.add_reg(9, 8, 4, lsl=3)              # x9 = gamma_H
 
-    a.add_imm_any(26, 21, WS_KB4_L)
-    a.add_imm_any(27, 21, WS_KB4_M)
-    a.add_imm_any(28, 21, WS_KB4_H)
+    a.ldr_uoff(26, SP, 80, rn_is_sp=True)   # kb4_rc_base (96 B/bkt: L=+0, M=+32, H=+64)
 
     a.movz(10, 0)  # b = 0
     a.label("dv4_is_b")
     a.cmp_reg(10, 2)
     a.b_cond("hs", "dv4_is_b_dn")
-    # diag += kb^2 for L, M, H
-    a.add_reg(11, 26, 10, lsl=5)
-    a.ldp_q_off(0, 1, 11, 0)
+    # diag += kb^2 for L, M, H (all 3 scenarios adjacent in 96 B!)
+    a.ldp_q_off(0, 1, 26, 0)
+    a.ldp_q_off(2, 3, 26, 32)
+    a.ldp_q_off(4, 5, 26, 64)
+    a.add_imm(26, 26, 96)
     a.fmla_2d(10, 0, 0)
     a.fmla_2d(11, 1, 1)
-    a.add_reg(11, 27, 10, lsl=5)
-    a.ldp_q_off(0, 1, 11, 0)
-    a.fmla_2d(12, 0, 0)
-    a.fmla_2d(13, 1, 1)
-    a.add_reg(11, 28, 10, lsl=5)
-    a.ldp_q_off(0, 1, 11, 0)
-    a.fmla_2d(14, 0, 0)
-    a.fmla_2d(15, 1, 1)
+    a.fmla_2d(12, 2, 2)
+    a.fmla_2d(13, 3, 3)
+    a.fmla_2d(14, 4, 4)
+    a.fmla_2d(15, 5, 5)
 
     # Skip cross if bucket b is OTHER_BUCKET
     a.add_reg(11, 7, 10, lsl=4)
@@ -1212,6 +1272,10 @@ def emit_eval_dv4_rc(a: Asm) -> None:
     a.add_imm_any(11, 21, WS_QRC4_TMP)
     a.add_reg(11, 11, 27, lsl=5)
     a.ldr_d_reg_lsl3(18, 11, 24)
+    # Non-finite (NaN / +Inf / -Inf) skips MAR21.4(5)(b) and propagates NaN -> exit 14
+    a.fsub_d(1, 18, 18)
+    a.fcmp_d_zero(1)
+    a.b_cond("vs", "dv4_cs_sqrt")
     a.fcmp_d_zero(18)
     a.b_cond("ge", "dv4_cs_sqrt")
 
@@ -1243,11 +1307,9 @@ def emit_eval_dv4_rc(a: Asm) -> None:
     a.add_reg(5, 21, 5)
     a.add_reg(5, 5, 3, lsl=9)             # dst_seff
 
-    a.mov_imm64(6, WS_KB4_L)
-    a.movz(8, 0x800)
-    a.madd(6, 27, 8, 6)
-    a.add_reg(6, 21, 6)
-    a.add_reg(6, 6, 24, lsl=3)            # src_kb4 (stride 32)
+    a.ldr_uoff(6, SP, 80, rn_is_sp=True)  # kb4_rc_base (96 B/bkt)
+    a.add_reg(6, 6, 27, lsl=5)            # + scen * 32
+    a.add_reg(6, 6, 24, lsl=3)            # src_kb4 (stride 96)
     a.add_reg(9, 25, 24, lsl=3)           # src_sb4 (stride 32)
 
     a.movz(8, 0)
@@ -1261,7 +1323,7 @@ def emit_eval_dv4_rc(a: Asm) -> None:
     a.fmin_d(0, 0, 1)
     a.fmax_d(0, 0, 2)
     a.str_d_reg_lsl3(0, 5, 8)             # seff
-    a.add_imm(6, 6, 32)
+    a.add_imm(6, 6, 96)
     a.add_imm(9, 9, 32)
     a.add_imm(8, 8, 1)
     a.b("dv4_ccl_lp")
@@ -1311,8 +1373,10 @@ def emit_eval_dv4_rc(a: Asm) -> None:
     a.fmadd_d(18, 17, 3, 16)
 
     a.label("dv4_cs_sqrt")
+    a.fsub_d(1, 18, 18)
     a.fmov_d_x(0, XZR)
     a.fmax_d(18, 18, 0)
+    a.fadd_d(18, 18, 1)
     a.fsqrt_d(18, 18)
 
     a.add_imm(8, 21, WS_LANE_RECS)
@@ -1406,6 +1470,9 @@ def emit_eval_curv4_rc(a: Asm) -> None:
     a.add_reg(7, 7, 4, lsl=4)
     a.ldr_uoff(8, 21, WS_C_RW)
     a.add_reg(8, 8, 6, lsl=3)
+    a.ldr_uoff(14, 21, WS_C_RW_DN)
+    a.add_reg(14, 14, 6, lsl=3)
+    a.str_uoff(14, SP, 64, rn_is_sp=True)   # rw_dn_base (MAR21.99 FAQ2)
     a.add_imm(9, 21, WS_GC_OFF)
     a.ldr_reg_lsl3(9, 9, 0)
     a.ldr_uoff(10, 21, WS_GD_TOT)
@@ -1461,13 +1528,16 @@ def emit_eval_curv4_rc(a: Asm) -> None:
     a.add_imm_any(3, 21, WS_CU4)
     a.add_imm_any(4, 21, WS_CD4)
     a.add_reg(5, 26, 24, lsl=3)
+    a.ldr_uoff(12, SP, 64, rn_is_sp=True)
+    a.add_reg(12, 12, 24, lsl=3)  # x12 = rw_dn ptr
     a.movz(6, 0)
 
     # Pure FP/NEON ldr_d + zip1_2d (ZERO GPR->SIMD ins_d_x stalls!)
     a.label("cv4_fill_lp")
     a.cmp_reg(6, 1)
     a.b_cond("hs", "cv4_fill_dn")
-    a.ldr_d_post(10, 5, 8)
+    a.ldr_d_post(10, 5, 8)        # d10 = rw_up[k]
+    a.ldr_d_post(12, 12, 8)       # d12 = rw_dn[k] (MAR21.99 FAQ2)
     a.add_reg(7, 14, 6, lsl=3)
 
     for l0, l1, v_u, v_d in ((0, 1, 0, 2), (2, 3, 1, 3)):
@@ -1498,10 +1568,11 @@ def emit_eval_curv4_rc(a: Asm) -> None:
         a.ldr_d_uoff(11, 9, 0)
         a.zip1_2d(7, 7, 11)
 
-        a.fmul_2d_elem(7, 7, 10, 0)
+        a.fmul_2d_elem(13, 7, 10, 0)  # rw_up * sdelta
         a.fsub_2d(v_u, 5, 4)
-        a.fsub_2d(v_u, v_u, 7)
+        a.fsub_2d(v_u, v_u, 13)
         a.fneg_2d(v_u, v_u)
+        a.fmul_2d_elem(7, 7, 12, 0)   # rw_dn * sdelta
         a.fsub_2d(v_d, 6, 4)
         a.fadd_2d(v_d, v_d, 7)
         a.fneg_2d(v_d, v_d)
@@ -1537,6 +1608,7 @@ def emit_eval_curv4_rc(a: Asm) -> None:
     a.stp_q_off(26, 27, 10, 160)
 
     a.cbz(2, "cv4_quad")
+    a.label("cv4_oth_start")
     a.movz(6, 0)
     a.label("cv4_oth_ln")
     a.cmp_imm(6, 4)
@@ -1546,7 +1618,12 @@ def emit_eval_curv4_rc(a: Asm) -> None:
     a.ldr_d_uoff(1, 7, 160)
     a.ldr_d_uoff(2, 7, 0)
     a.ldr_d_uoff(3, 7, 32)
+    a.fsub_d(4, 2, 2)
+    a.fsub_d(5, 3, 3)
+    a.fadd_d(4, 4, 5)
+    a.fadd_d(0, 0, 4)
     a.fcmp_d(0, 1)
+    a.b_cond("vs", "cv4_oth_nan")
     a.b_cond("gt", "cv4_oth_u")
     a.b_cond("lt", "cv4_oth_d")
     a.fcmp_d(2, 3)
@@ -1554,6 +1631,10 @@ def emit_eval_curv4_rc(a: Asm) -> None:
     a.label("cv4_oth_d")
     a.fmov_d_d(0, 1)
     a.fmov_d_d(2, 3)
+    a.b("cv4_oth_u")
+    a.label("cv4_oth_nan")
+    a.fadd_d(0, 0, 1)
+    a.fmov_d_d(2, 0)
     a.label("cv4_oth_u")
     for kb_o, sb_o in ((WS_KB4_L, WS_CSB4_L), (WS_KB4_M, WS_CSB4_M), (WS_KB4_H, WS_CSB4_H)):
         a.add_imm_any(8, 21, kb_o)
@@ -1566,6 +1647,58 @@ def emit_eval_curv4_rc(a: Asm) -> None:
     a.b("cv4_oth_ln")
 
     a.label("cv4_quad")
+    # Fast path for single-RF curvature buckets (m == 1: all 4 GIRR + 4 FX = 8/22 buckets!):
+    # ku = max(cu, 0), kd = max(cd, 0) identical for L/M/H (skips 12 fsqrt.2d per bucket!)
+    a.cmp_imm(1, 1)
+    a.b_cond("ne", "cv4_quad_multi")
+    # For m==1, pos_sum_u == max(cu, 0) and pos_sum_d == max(cd, 0); exact same selection as OTHER!
+    a.b("cv4_oth_start")
+
+    a.label("cv4_quad_multi")
+    # Fast path for m == 2 curvature buckets (single (0,1) pair; loads rho_tri once for both u & d!)
+    a.cmp_imm(1, 2)
+    a.b_cond("ne", "cv4_quad_gen")
+    a.add_imm_any(3, 21, WS_BKT_TRI_OFF)
+    a.ldr_reg_lsl3(3, 3, 27)
+    a.ldr_uoff(4, 21, WS_RHO_TRI)
+    a.add_reg(4, 4, 3)
+    a.ldr_q_uoff(10, 4, 0)        # (rL, rM)
+    a.ldr_d_uoff(11, 4, 16)       # rH
+    a.add_imm_any(12, 21, WS_SEFF_TMP)
+    for src_off, diag_disp, qout_disp in ((WS_CU4, 64, 192), (WS_CD4, 96, 288)):
+        a.add_imm_any(5, 21, src_off)
+        a.ldp_q_off(0, 1, 5, 0)   # c[0][0..3]
+        a.ldp_q_off(2, 3, 5, 32)  # c[1][0..3]
+        a.fcmlt_2d_zero(14, 0)
+        a.fcmlt_2d_zero(15, 1)
+        a.fcmlt_2d_zero(6, 2)
+        a.fcmlt_2d_zero(7, 3)
+        a.and_16b(14, 14, 6)
+        a.and_16b(15, 15, 7)
+        a.fmul_2d(4, 0, 2)
+        a.fmul_2d(5, 1, 3)
+        a.bic_16b(4, 4, 14)       # psi * c0 * c1 [0..1]
+        a.bic_16b(5, 5, 15)       # psi * c0 * c1 [2..3]
+        a.fmul_2d(4, 4, 28)       # 2.0 * psi * c0 * c1 [0..1]
+        a.fmul_2d(5, 5, 28)       # 2.0 * psi * c0 * c1 [2..3]
+        a.ldp_q_off(18, 19, 12, diag_disp)
+        for s_i, (rreg, rlane) in enumerate(((10, 0), (10, 1), (11, 0))):
+            a.mov_16b(0, 18)
+            a.mov_16b(1, 19)
+            a.fmla_2d_elem(0, 4, rreg, rlane)
+            a.fmla_2d_elem(1, 5, rreg, rlane)
+            a.fsub_2d(2, 0, 0)
+            a.fsub_2d(3, 1, 1)
+            a.fmax_2d(0, 0, 29)
+            a.fmax_2d(1, 1, 29)
+            a.fadd_2d(0, 0, 2)
+            a.fadd_2d(1, 1, 3)
+            a.fsqrt_2d(0, 0)
+            a.fsqrt_2d(1, 1)
+            a.stp_q_off(0, 1, 12, qout_disp + s_i * 32)
+    a.b("cv4_sel_start")
+
+    a.label("cv4_quad_gen")
     for p_tag, src_off, diag_disp, qout_disp in (
         ("u", WS_CU4, 64, 192),
         ("d", WS_CD4, 96, 288),
@@ -1624,41 +1757,65 @@ def emit_eval_curv4_rc(a: Asm) -> None:
             a.mov_16b(1, 19)
             a.fmla_2d(0, o0, 28)
             a.fmla_2d(1, o1, 28)
+            a.fsub_2d(2, 0, 0)
+            a.fsub_2d(3, 1, 1)
             a.fmax_2d(0, 0, 29)
             a.fmax_2d(1, 1, 29)
+            a.fadd_2d(0, 0, 2)
+            a.fadd_2d(1, 1, 3)
             a.fsqrt_2d(0, 0)
             a.fsqrt_2d(1, 1)
             a.stp_q_off(0, 1, 10, qout_disp + s_i * 32)
 
+    a.label("cv4_sel_start")
+    # Branchless 4-portfolio NEON .2d selection across all 3 scenarios (0 scalar branches!)
     a.add_imm_any(10, 21, WS_SEFF_TMP)
+    a.ldp_q_off(16, 17, 10, 0)     # sum_u[0..1], sum_u[2..3]
+    a.ldp_q_off(18, 19, 10, 32)    # sum_d[0..1], sum_d[2..3]
+    a.fsub_2d(20, 16, 16)          # nan_su01
+    a.fsub_2d(21, 17, 17)          # nan_su23
+    a.fsub_2d(22, 18, 18)          # nan_sd01
+    a.fsub_2d(23, 19, 19)          # nan_sd23
+    a.fadd_2d(20, 20, 22)          # nan_sum01
+    a.fadd_2d(21, 21, 23)          # nan_sum23
+    a.fcmgt_2d(22, 16, 18)         # sgt01 = (sum_u > sum_d)
+    a.fcmgt_2d(23, 17, 19)         # sgt23
+
     for s_i, (kb_o, sb_o) in enumerate(((WS_KB4_L, WS_CSB4_L), (WS_KB4_M, WS_CSB4_M), (WS_KB4_H, WS_CSB4_H))):
+        a.ldp_q_off(0, 1, 10, 192 + s_i * 32)   # ku01, ku23
+        a.ldp_q_off(2, 3, 10, 288 + s_i * 32)   # kd01, kd23
+        a.fsub_2d(4, 0, 0)
+        a.fsub_2d(5, 1, 1)
+        a.fsub_2d(6, 2, 2)
+        a.fsub_2d(7, 3, 3)
+        a.fadd_2d(4, 4, 6)
+        a.fadd_2d(5, 5, 7)
+        a.fadd_2d(4, 4, 20)        # poison01 (0 if all 4 finite, NaN otherwise)
+        a.fadd_2d(5, 5, 21)        # poison23
+        a.fcmgt_2d(6, 0, 2)        # gt01 = (ku > kd)
+        a.fcmgt_2d(7, 1, 3)        # gt23
+        a.fcmeq_2d(8, 0, 2)        # eq01 = (ku == kd)
+        a.fcmeq_2d(9, 1, 3)        # eq23
+        a.and_16b(8, 8, 22)        # eq01 & sgt01
+        a.and_16b(9, 9, 23)        # eq23 & sgt23
+        a.orr_16b(6, 6, 8)         # pick_u01
+        a.orr_16b(7, 7, 9)         # pick_u23
+        a.mov_16b(8, 6)
+        a.mov_16b(9, 7)
+        a.bsl_16b(6, 0, 2)         # kb_sel01
+        a.bsl_16b(7, 1, 3)         # kb_sel23
+        a.bsl_16b(8, 16, 18)       # sb_sel01
+        a.bsl_16b(9, 17, 19)       # sb_sel23
+        a.fadd_2d(6, 6, 4)
+        a.fadd_2d(7, 7, 5)
+        a.fadd_2d(8, 8, 4)
+        a.fadd_2d(9, 9, 5)
         a.add_imm_any(11, 21, kb_o)
         a.add_reg(11, 11, 23, lsl=5)
+        a.stp_q_off(6, 7, 11, 0)
         a.add_imm_any(12, 21, sb_o)
         a.add_reg(12, 12, 23, lsl=5)
-        a.movz(6, 0)
-        a.label(f"cv4_sel_{s_i}")
-        a.cmp_imm(6, 4)
-        a.b_cond("hs", f"cv4_sel_{s_i}_dn")
-        a.add_reg(7, 10, 6, lsl=3)
-        a.ldr_d_uoff(0, 7, 192 + s_i * 32)
-        a.ldr_d_uoff(1, 7, 288 + s_i * 32)
-        a.ldr_d_uoff(2, 7, 0)
-        a.ldr_d_uoff(3, 7, 32)
-        a.fcmp_d(0, 1)
-        a.b_cond("gt", f"cv4_sel_{s_i}_u")
-        a.b_cond("lt", f"cv4_sel_{s_i}_d")
-        a.fcmp_d(2, 3)
-        a.b_cond("gt", f"cv4_sel_{s_i}_u")
-        a.label(f"cv4_sel_{s_i}_d")
-        a.fmov_d_d(0, 1)
-        a.fmov_d_d(2, 3)
-        a.label(f"cv4_sel_{s_i}_u")
-        a.str_d_reg_lsl3(0, 11, 6)
-        a.str_d_reg_lsl3(2, 12, 6)
-        a.add_imm(6, 6, 1)
-        a.b(f"cv4_sel_{s_i}")
-        a.label(f"cv4_sel_{s_i}_dn")
+        a.stp_q_off(8, 9, 12, 0)
 
     a.label("cv4_bkt_next")
     a.add_reg(24, 24, 1)
@@ -1738,8 +1895,12 @@ def emit_eval_curv4_rc(a: Asm) -> None:
         a.label(f"cv4_sb_{s_i}_dn")
         a.fmla_2d(16, 18, 28)
         a.fmla_2d(17, 19, 28)
+        a.fsub_2d(0, 16, 16)
+        a.fsub_2d(1, 17, 17)
         a.fmax_2d(16, 16, 29)
         a.fmax_2d(17, 17, 29)
+        a.fadd_2d(16, 16, 0)
+        a.fadd_2d(17, 17, 1)
         a.fsqrt_2d(16, 16)
         a.fsqrt_2d(17, 17)
         a.stp_q_off(16, 17, 11, s_i * 32)
@@ -1815,8 +1976,10 @@ def emit_euler4_fast_rc(a: Asm) -> None:
     a.add_reg(11, 11, 7, lsl=5)
     a.add_imm_any(12, 21, WS_D_SB4_ALL)
     a.add_reg(12, 12, 5, lsl=5)
-    a.add_imm_any(13, 21, WS_D_KBO4_ALL)
-    a.add_reg(13, 13, 5, lsl=5)
+    a.add_imm_any(13, 21, WS_D_KB4_ALL)
+    a.movz(24, 96)
+    a.madd(13, 5, 24, 13)          # kb4_rc_base (96 B/bkt)
+    a.add_reg(13, 13, 2, lsl=5)    # + best_s * 32 -> kb4_rc_s (stride 96 B/bkt)
     a.ldr_uoff(14, 21, WS_EULER_D_MEAN)
     a.add_reg(14, 14, 7, lsl=3)
     a.ldr_uoff(15, 21, WS_EULER_D_P0)
@@ -1842,8 +2005,10 @@ def emit_euler4_fast_rc(a: Asm) -> None:
     a.add_reg(11, 11, 7, lsl=5)
     a.add_imm_any(12, 21, WS_V_SB4_ALL)
     a.add_reg(12, 12, 5, lsl=5)
-    a.add_imm_any(13, 21, WS_V_KBO4_ALL)
-    a.add_reg(13, 13, 5, lsl=5)
+    a.add_imm_any(13, 21, WS_V_KB4_ALL)
+    a.movz(24, 96)
+    a.madd(13, 5, 24, 13)
+    a.add_reg(13, 13, 2, lsl=5)    # kb4_rc_s (stride 96 B/bkt)
     a.ldr_uoff(14, 21, WS_EULER_V_MEAN)
     a.add_reg(14, 14, 7, lsl=3)
     a.ldr_uoff(15, 21, WS_EULER_V_P0)
@@ -1973,12 +2138,13 @@ def emit_euler4_fast_rc(a: Asm) -> None:
     a.add_reg(25, 25, 24, lsl=5) # x25 = ws4_b
 
     a.cbz(3, "e4_std_bkt")
-    # OTHER_BUCKET: 4-lane branchless NEON sign * kbo4[b] * inv_cap4 * rw[k]
+    # OTHER_BUCKET: 4-lane branchless NEON sign * kb4_s[b] * inv_cap4 * rw[k]
     a.ldr_uoff(9, SP, 32, rn_is_sp=True)
-    a.add_reg(9, 9, 23, lsl=5)
-    a.ldp_q_off(26, 27, 9, 0)    # kbo4[b][0..3]
-    a.fmul_2d(26, 26, 24)        # kbo * inv_cap[0..1]
-    a.fmul_2d(27, 27, 25)        # kbo * inv_cap[2..3]
+    a.movz(10, 96)
+    a.madd(9, 23, 10, 9)
+    a.ldp_q_off(26, 27, 9, 0)    # kb4_s[b][0..3]
+    a.fmul_2d(26, 26, 24)        # kb * inv_cap[0..1]
+    a.fmul_2d(27, 27, 25)        # kb * inv_cap[2..3]
     a.fneg_2d(28, 26)
     a.fneg_2d(29, 27)
     a.eor_16b(30, 30, 30)
@@ -2011,17 +2177,192 @@ def emit_euler4_fast_rc(a: Asm) -> None:
     a.b("e4_oth_lp")
 
     # ------------------------------------------------------------------
-    # STANDARD BUCKET: 2-ROW x 2-COL UNROLLED 4-PORTFOLIO NEON .2D MATVEC!
-    # v26,v27 = gb4[b][0..3] (pre-loaded into accumulators!)
+    # STANDARD BUCKET: 4-ROW x 2-COL UNROLLED 4-PORTFOLIO NEON .2D MATVEC!
+    # v26,v27 = gb4[b][0..3]; v28,v29 = mask(kb4[b] > 0) for exact floored Euler!
+    # 8 independent accumulators (v16..v23) halve ws4 loads & eliminate FMA stalls!
     # ------------------------------------------------------------------
     a.label("e4_std_bkt")
     a.add_imm_any(9, 21, WS_GB4_EULER)
     a.add_reg(9, 9, 23, lsl=5)
     a.ldp_q_off(26, 27, 9, 0)    # gb4[b][0..3]
+    a.ldr_uoff(9, SP, 32, rn_is_sp=True)
+    a.movz(10, 96)
+    a.madd(9, 23, 10, 9)
+    a.ldp_q_off(0, 1, 9, 0)      # kb4_s[b][0..3]
+    a.fcmgt_2d_zero(28, 0)       # v28 = mask(kb01 > 0)
+    a.fcmgt_2d_zero(29, 1)       # v29 = mask(kb23 > 0)
+    # Fast path for single-RF buckets (m == 1, e.g. all 6 FX buckets): R*ws = ws directly!
+    a.cmp_imm(2, 1)
+    a.b_cond("ne", "e4_std_multi")
+    a.ldp_q_off(16, 17, 25, 0)   # ws4[0]
+    a.and_16b(16, 16, 28)
+    a.and_16b(17, 17, 29)
+    a.fadd_2d(16, 16, 26)
+    a.fadd_2d(17, 17, 27)
+    a.ldr_d_uoff(6, 5, 0)        # rw[0]
+    a.fmul_2d(16, 16, 24)
+    a.fmul_2d(17, 17, 25)
+    a.fmul_2d_elem(16, 16, 6, 0)
+    a.fmul_2d_elem(17, 17, 6, 0)
+    a.cbz(8, "e4_m1_np0")
+    a.str_d_uoff(16, 7, 0)
+    a.label("e4_m1_np0")
+    a.fadd_2d(16, 16, 17)
+    a.faddp_d(16, 16)
+    a.ldr_d_uoff(1, 6, 0)
+    a.fadd_d(1, 1, 16)
+    a.str_d_uoff(1, 6, 0)
+    a.b("e4_bkt_next")
+
+    a.label("e4_std_multi")
     a.ldr_uoff(9, SP, 64, rn_is_sp=True)
     a.add_reg(9, 9, 4, lsl=3)    # x9 = rho_s_b
     a.lsl_imm(11, 2, 3)          # row_stride = m * 8
     a.movz(10, 0)                # k = 0
+
+    a.label("e4_k4_lp")
+    a.add_imm(12, 10, 4)
+    a.cmp_reg(12, 2)
+    a.b_cond("hi", "e4_k2_lp")
+    a.mul(12, 10, 11)
+    a.add_reg(12, 9, 12)         # row0
+    a.add_reg(13, 12, 11)        # row1
+    a.add_reg(0, 13, 11)         # row2
+    a.add_reg(1, 0, 11)          # row3
+    a.mov_reg(14, 25)            # ws4 ptr
+    a.mov_reg(15, 2)             # l_rem = m
+    for vr in (16, 17, 18, 19, 20, 21, 22, 23):
+        a.eor_16b(vr, vr, vr)
+
+    a.label("e4_l4_4_lp")
+    a.cmp_imm(15, 4)
+    a.b_cond("lo", "e4_l2_4_lp")
+    # 4 columns x 4 rows: ldp q fetches 4 row elements per load instruction!
+    a.ldp_q_post(4, 8, 12, 32)   # row0[l..l+3]
+    a.ldp_q_post(5, 9, 13, 32)   # row1[l..l+3]
+    a.ldp_q_post(6, 10, 0, 32)   # row2[l..l+3]
+    a.ldp_q_post(7, 11, 1, 32)   # row3[l..l+3]
+    a.ldp_q_post(0, 1, 14, 32)   # ws4[l]
+    a.ldp_q_post(2, 3, 14, 32)   # ws4[l+1]
+    a.fmla_2d_elem(16, 0, 4, 0)
+    a.fmla_2d_elem(17, 1, 4, 0)
+    a.fmla_2d_elem(18, 0, 5, 0)
+    a.fmla_2d_elem(19, 1, 5, 0)
+    a.fmla_2d_elem(20, 0, 6, 0)
+    a.fmla_2d_elem(21, 1, 6, 0)
+    a.fmla_2d_elem(22, 0, 7, 0)
+    a.fmla_2d_elem(23, 1, 7, 0)
+    a.fmla_2d_elem(16, 2, 4, 1)
+    a.fmla_2d_elem(17, 3, 4, 1)
+    a.fmla_2d_elem(18, 2, 5, 1)
+    a.fmla_2d_elem(19, 3, 5, 1)
+    a.fmla_2d_elem(20, 2, 6, 1)
+    a.fmla_2d_elem(21, 3, 6, 1)
+    a.fmla_2d_elem(22, 2, 7, 1)
+    a.fmla_2d_elem(23, 3, 7, 1)
+    a.ldp_q_post(0, 1, 14, 32)   # ws4[l+2]
+    a.ldp_q_post(2, 3, 14, 32)   # ws4[l+3]
+    a.fmla_2d_elem(16, 0, 8, 0)
+    a.fmla_2d_elem(17, 1, 8, 0)
+    a.fmla_2d_elem(18, 0, 9, 0)
+    a.fmla_2d_elem(19, 1, 9, 0)
+    a.fmla_2d_elem(20, 0, 10, 0)
+    a.fmla_2d_elem(21, 1, 10, 0)
+    a.fmla_2d_elem(22, 0, 11, 0)
+    a.fmla_2d_elem(23, 1, 11, 0)
+    a.fmla_2d_elem(16, 2, 8, 1)
+    a.fmla_2d_elem(17, 3, 8, 1)
+    a.fmla_2d_elem(18, 2, 9, 1)
+    a.fmla_2d_elem(19, 3, 9, 1)
+    a.fmla_2d_elem(20, 2, 10, 1)
+    a.fmla_2d_elem(21, 3, 10, 1)
+    a.fmla_2d_elem(22, 2, 11, 1)
+    a.fmla_2d_elem(23, 3, 11, 1)
+    a.sub_imm(15, 15, 4)
+    a.b("e4_l4_4_lp")
+
+    a.label("e4_l2_4_lp")
+    a.cmp_imm(15, 2)
+    a.b_cond("lo", "e4_l1_4_chk")
+    a.ldp_q_post(0, 1, 14, 32)   # ws4[l]
+    a.ldp_q_post(2, 3, 14, 32)   # ws4[l+1]
+    a.ldr_q_post(4, 12, 16)      # row0[l, l+1]
+    a.ldr_q_post(5, 13, 16)      # row1[l, l+1]
+    a.ldr_q_post(6, 0, 16)       # row2[l, l+1]
+    a.ldr_q_post(7, 1, 16)       # row3[l, l+1]
+    a.fmla_2d_elem(16, 0, 4, 0)
+    a.fmla_2d_elem(17, 1, 4, 0)
+    a.fmla_2d_elem(18, 0, 5, 0)
+    a.fmla_2d_elem(19, 1, 5, 0)
+    a.fmla_2d_elem(20, 0, 6, 0)
+    a.fmla_2d_elem(21, 1, 6, 0)
+    a.fmla_2d_elem(22, 0, 7, 0)
+    a.fmla_2d_elem(23, 1, 7, 0)
+    a.fmla_2d_elem(16, 2, 4, 1)
+    a.fmla_2d_elem(17, 3, 4, 1)
+    a.fmla_2d_elem(18, 2, 5, 1)
+    a.fmla_2d_elem(19, 3, 5, 1)
+    a.fmla_2d_elem(20, 2, 6, 1)
+    a.fmla_2d_elem(21, 3, 6, 1)
+    a.fmla_2d_elem(22, 2, 7, 1)
+    a.fmla_2d_elem(23, 3, 7, 1)
+    a.sub_imm(15, 15, 2)
+    a.b("e4_l2_4_lp")
+
+    a.label("e4_l1_4_chk")
+    a.cbz(15, "e4_k4_st")
+    a.ldp_q_off(0, 1, 14, 0)
+    a.ldr_d_uoff(4, 12, 0)
+    a.ldr_d_uoff(5, 13, 0)
+    a.ldr_d_uoff(6, 0, 0)
+    a.ldr_d_uoff(7, 1, 0)
+    a.fmla_2d_elem(16, 0, 4, 0)
+    a.fmla_2d_elem(17, 1, 4, 0)
+    a.fmla_2d_elem(18, 0, 5, 0)
+    a.fmla_2d_elem(19, 1, 5, 0)
+    a.fmla_2d_elem(20, 0, 6, 0)
+    a.fmla_2d_elem(21, 1, 6, 0)
+    a.fmla_2d_elem(22, 0, 7, 0)
+    a.fmla_2d_elem(23, 1, 7, 0)
+
+    a.label("e4_k4_st")
+    for r0, r1 in ((16, 17), (18, 19), (20, 21), (22, 23)):
+        a.and_16b(r0, r0, 28)
+        a.and_16b(r1, r1, 29)
+        a.fadd_2d(r0, r0, 26)
+        a.fadd_2d(r1, r1, 27)
+    a.add_reg(12, 5, 10, lsl=3)
+    a.ldp_q_off(6, 7, 12, 0)     # v6=(rw_k, rw_{k+1}), v7=(rw_{k+2}, rw_{k+3})
+    for r0, r1, rv, lane in ((16, 17, 6, 0), (18, 19, 6, 1), (20, 21, 7, 0), (22, 23, 7, 1)):
+        a.fmul_2d(r0, r0, 24)
+        a.fmul_2d(r1, r1, 25)
+        a.fmul_2d_elem(r0, r0, rv, lane)
+        a.fmul_2d_elem(r1, r1, rv, lane)
+    a.cbz(8, "e4_k4_np0")
+    a.ins_d_d(0, 0, 16, 0)
+    a.ins_d_d(0, 1, 18, 0)
+    a.ins_d_d(1, 0, 20, 0)
+    a.ins_d_d(1, 1, 22, 0)
+    a.add_reg(13, 7, 10, lsl=3)
+    a.stp_q_off(0, 1, 13, 0)
+    a.label("e4_k4_np0")
+    a.fadd_2d(16, 16, 17)
+    a.fadd_2d(18, 18, 19)
+    a.fadd_2d(20, 20, 21)
+    a.fadd_2d(22, 22, 23)
+    a.faddp_d(16, 16)
+    a.faddp_d(18, 18)
+    a.faddp_d(20, 20)
+    a.faddp_d(22, 22)
+    a.ins_d_d(16, 1, 18, 0)
+    a.ins_d_d(20, 1, 22, 0)
+    a.add_reg(13, 6, 10, lsl=3)
+    a.ldp_q_off(0, 1, 13, 0)
+    a.fadd_2d(0, 0, 16)
+    a.fadd_2d(1, 1, 20)
+    a.stp_q_off(0, 1, 13, 0)
+    a.add_imm(10, 10, 4)
+    a.b("e4_k4_lp")
 
     a.label("e4_k2_lp")
     a.add_imm(12, 10, 2)
@@ -2032,10 +2373,10 @@ def emit_euler4_fast_rc(a: Asm) -> None:
     a.add_reg(13, 12, 11)        # row1
     a.mov_reg(14, 25)            # ws4 ptr
     a.mov_reg(15, 2)             # l_rem = m
-    a.mov_16b(16, 26)            # acc0_01 = gb4_01
-    a.mov_16b(17, 27)            # acc0_23 = gb4_23
-    a.mov_16b(18, 26)            # acc1_01 = gb4_01
-    a.mov_16b(19, 27)            # acc1_23 = gb4_23
+    a.eor_16b(16, 16, 16)        # acc0_01 = 0 (masked by kb>0 then + gb4)
+    a.eor_16b(17, 17, 17)
+    a.eor_16b(18, 18, 18)
+    a.eor_16b(19, 19, 19)
 
     a.label("e4_l2_lp")
     a.cmp_imm(15, 2)
@@ -2066,6 +2407,15 @@ def emit_euler4_fast_rc(a: Asm) -> None:
     a.fmla_2d_elem(19, 1, 5, 0)
 
     a.label("e4_k2_st")
+    # Apply floored-bucket mask (kb <= 0 -> R*WS = 0) before adding gb4!
+    a.and_16b(16, 16, 28)
+    a.and_16b(17, 17, 29)
+    a.and_16b(18, 18, 28)
+    a.and_16b(19, 19, 29)
+    a.fadd_2d(16, 16, 26)
+    a.fadd_2d(17, 17, 27)
+    a.fadd_2d(18, 18, 26)
+    a.fadd_2d(19, 19, 27)
     a.add_reg(12, 5, 10, lsl=3)
     a.ldr_q_uoff(6, 12, 0)       # (rw_k, rw_{k+1})
     a.fmul_2d(16, 16, 24)
@@ -2102,8 +2452,8 @@ def emit_euler4_fast_rc(a: Asm) -> None:
     a.add_reg(12, 9, 12)
     a.mov_reg(14, 25)
     a.mov_reg(15, 2)
-    a.mov_16b(16, 26)
-    a.mov_16b(17, 27)
+    a.eor_16b(16, 16, 16)
+    a.eor_16b(17, 17, 17)
     a.label("e4_s_lp")
     a.cbz(15, "e4_s_st")
     a.ldp_q_post(0, 1, 14, 32)
@@ -2113,6 +2463,10 @@ def emit_euler4_fast_rc(a: Asm) -> None:
     a.sub_imm(15, 15, 1)
     a.b("e4_s_lp")
     a.label("e4_s_st")
+    a.and_16b(16, 16, 28)
+    a.and_16b(17, 17, 29)
+    a.fadd_2d(16, 16, 26)
+    a.fadd_2d(17, 17, 27)
     a.ldr_d_reg_lsl3(6, 5, 10)
     a.fmul_2d(16, 16, 24)
     a.fmul_2d(17, 17, 25)
@@ -2195,7 +2549,7 @@ def emit_euler_single_rc(a: Asm) -> None:
     a.mov_imm64(26, WS_D_SEFF_SAVE)
     a.mov_imm64(27, WS_D_SB4_ALL)
     a.mov_imm64(28, WS_D_ALT_SAVE)
-    a.mov_imm64(6, WS_D_KBO4_ALL)
+    a.mov_imm64(6, WS_D_KB4_ALL)
     a.b("eu_setup_dn")
 
     a.label("eu_setup_v")
@@ -2221,7 +2575,7 @@ def emit_euler_single_rc(a: Asm) -> None:
     a.mov_imm64(26, WS_V_SEFF_SAVE)
     a.mov_imm64(27, WS_V_SB4_ALL)
     a.mov_imm64(28, WS_V_ALT_SAVE)
-    a.mov_imm64(6, WS_V_KBO4_ALL)
+    a.mov_imm64(6, WS_V_KB4_ALL)
 
     a.label("eu_setup_dn")
     a.cbz(11, "eu_epilogue")
@@ -2233,8 +2587,10 @@ def emit_euler_single_rc(a: Asm) -> None:
     a.add_reg(27, 27, 10, lsl=5)
     a.add_reg(27, 27, 0, lsl=3)    # x27 = sb4[b_glob][lane] (stride 32!)
     a.add_reg(6, 21, 6)
-    a.add_reg(6, 6, 10, lsl=5)
-    a.add_reg(6, 6, 0, lsl=3)      # x6 = kbo4[b_glob][lane] (stride 32!)
+    a.movz(9, 96)
+    a.madd(6, 10, 9, 6)            # + b_glob * 96
+    a.add_reg(6, 6, 3, lsl=5)      # + best_s * 32
+    a.add_reg(6, 6, 0, lsl=3)      # x6 = kb4[b_glob][best_s][lane] (stride 96!)
     a.str_uoff(6, SP, 88, rn_is_sp=True)
 
     a.add_reg(28, 21, 28)
@@ -2357,9 +2713,10 @@ def emit_euler_single_rc(a: Asm) -> None:
     a.fmov_d_x(24, 9)
 
     a.cbz(3, "eu_normal_bkt")
-    # OTHER_BUCKET: read kb from kbo4[b_glob][lane] (stride 32)!
+    # OTHER_BUCKET: read kb from kb4[b_glob][best_s][lane] (stride 96)!
     a.ldr_uoff(9, SP, 88, rn_is_sp=True)
-    a.add_reg(9, 9, 23, lsl=5)
+    a.movz(10, 96)
+    a.madd(9, 23, 10, 9)
     a.ldr_d_uoff(25, 9, 0)
     a.fmul_d(25, 25, 24)
     a.fneg_d(26, 25)
@@ -2388,14 +2745,18 @@ def emit_euler_single_rc(a: Asm) -> None:
     a.add_imm_any(9, 21, WS_GB_EULER)
     a.ldr_d_reg_lsl3(26, 9, 23)
     a.fmov_d_d(25, 24)
-    a.cbz(28, "eu_matvec")
-    # Clipped check: sb from sb4 (x27 stride 32), kb from cold kb_save (x25 stride 8)
+    # Load kb_b from kb4[b_glob][best_s][lane] (stride 96)
+    a.ldr_uoff(9, SP, 88, rn_is_sp=True)
+    a.movz(10, 96)
+    a.madd(9, 23, 10, 9)
+    a.ldr_d_uoff(1, 9, 0)         # d1 = kb[b]
+    a.cbz(28, "eu_chk_floor")
+    # Clipped check: sb from sb4 (x27 stride 32)
     a.add_reg(9, 27, 23, lsl=5)
     a.ldr_d_uoff(0, 9, 0)
-    a.ldr_d_reg_lsl3(1, 25, 23)
     a.fabs_d(2, 0)
     a.fcmp_d(2, 1)
-    a.b_cond("le", "eu_matvec")
+    a.b_cond("le", "eu_chk_floor")
     a.fcmp_d_zero(1)
     a.b_cond("le", "eu_bkt_next")
     a.ldr_f64_const(3, 1.0)
@@ -2408,6 +2769,27 @@ def emit_euler_single_rc(a: Asm) -> None:
     a.fadd_d(3, 3, 4)
     a.fmul_d(25, 3, 24)
     a.fmov_d_x(26, XZR)
+    a.b("eu_matvec")
+
+    a.label("eu_chk_floor")
+    a.fcmp_d_zero(1)
+    a.b_cond("gt", "eu_matvec")
+    # Floored intra-bucket quadratic (Q_b <= 0 -> K_b = 0): d(K_b^2)/d(WS) = 0; only gb[b]/cap!
+    a.fmul_d(25, 26, 24)
+    a.movz(10, 0)
+    a.label("eu_floor_lp")
+    a.cmp_reg(10, 2)
+    a.b_cond("hs", "eu_bkt_next")
+    a.ldr_d_reg_lsl3(1, 5, 10)
+    a.fmul_d(1, 1, 25)
+    a.ldr_d_reg_lsl3(2, 6, 10)
+    a.fadd_d(2, 2, 1)
+    a.str_d_reg_lsl3(2, 6, 10)
+    a.cbz(8, "eu_floor_np0")
+    a.str_d_reg_lsl3(1, 7, 10)
+    a.label("eu_floor_np0")
+    a.add_imm(10, 10, 1)
+    a.b("eu_floor_lp")
 
     a.label("eu_matvec")
     a.ldr_uoff(9, SP, 72, rn_is_sp=True)
@@ -2565,36 +2947,9 @@ def emit_program() -> tuple[bytes, int]:
     a.b_cond("hi", "close_in_exit_3")
     a.str_uoff(4, 21, WS_IN_LEN)
 
-    a.mov_reg(0, 24)
-    a.movz(1, O_WRONLY_CREAT)
-    a.movz(2, MODE_0644)
-    emit_syscall(a, SYS_OPEN)
-    a.b_cond("cs", "close_in_exit_4")
-    a.str_uoff(0, 21, WS_OUT_FD)
-
-    a.add_imm(1, 21, WS_STAT_OUT)
-    emit_syscall(a, SYS_FSTAT64)
-    a.b_cond("cs", "close_both_exit_5")
-
-    a.add_imm(1, 21, WS_STAT_IN)
-    a.add_imm(2, 21, WS_STAT_OUT)
-    a.ldr_w_uoff(3, 1, 0)
-    a.ldr_w_uoff(4, 2, 0)
-    a.cmp_reg(3, 4)
-    a.b_cond("ne", "alias_ok")
-    a.ldr_uoff(3, 1, 8)
-    a.ldr_uoff(4, 2, 8)
-    a.cmp_reg(3, 4)
-    a.b_cond("eq", "close_both_exit_6")
-
-    a.label("alias_ok")
-    a.ldr_uoff(0, 21, WS_OUT_FD)
-    a.movz(1, 0)
-    emit_syscall(a, SYS_FTRUNCATE)
-    a.b_cond("cs", "close_both_exit_7")
-
+    # Phase 1: load private input copy & validate BEFORE touching output file!
     a.ldr_uoff(1, 21, WS_IN_LEN)
-    emit_mmap_anon(a, 1, "close_both_exit_8")
+    emit_mmap_anon(a, 1, "close_in_exit_8")
     a.mov_reg(19, 0)
     a.movz(25, 0)
     a.ldr_uoff(26, 21, WS_IN_LEN)
@@ -2608,9 +2963,9 @@ def emit_program() -> tuple[bytes, int]:
     a.b_cond("cc", "read_ok")
     a.cmp_imm(0, EINTR)
     a.b_cond("eq", "read_lp")
-    a.b("close_both_exit_8")
+    a.b("close_in_exit_8")
     a.label("read_ok")
-    a.cbz(0, "close_both_exit_8")
+    a.cbz(0, "close_in_exit_8")
     a.add_reg(25, 25, 0)
     a.b("read_lp")
     a.label("read_dn")
@@ -2618,9 +2973,40 @@ def emit_program() -> tuple[bytes, int]:
     a.bl("fn_validate_parse")
     a.cbz(0, "parse_ok")
     a.mov_reg(27, 0)
-    a.b("close_both_exit_x27")
+    a.b("close_in_exit_x27")
 
+    # Phase 2 (after input validation): open output with NO O_TRUNC, fstat + S_IFCHR + alias guard!
     a.label("parse_ok")
+    a.mov_reg(0, 24)
+    a.movz(1, O_WRONLY_CREAT)
+    a.movz(2, MODE_0644)
+    emit_syscall(a, SYS_OPEN)
+    a.b_cond("cs", "close_in_exit_4")
+    a.str_uoff(0, 21, WS_OUT_FD)
+
+    a.add_imm(1, 21, WS_STAT_OUT)
+    emit_syscall(a, SYS_FSTAT64)
+    a.b_cond("cs", "close_both_exit_5")
+    a.add_imm(1, 21, WS_STAT_OUT)
+    a.ldrh_uoff(2, 1, 4)
+    a.movz(3, 0xF000)
+    a.and_reg(2, 2, 3)
+    a.movz(3, 0x2000)  # S_IFCHR (e.g. /dev/null) rejected with rc=5
+    a.cmp_reg(2, 3)
+    a.b_cond("eq", "close_both_exit_5")
+
+    a.add_imm(1, 21, WS_STAT_IN)
+    a.add_imm(2, 21, WS_STAT_OUT)
+    a.ldr_w_uoff(3, 1, 0)
+    a.ldr_w_uoff(4, 2, 0)
+    a.cmp_reg(3, 4)
+    a.b_cond("ne", "alias_ok")
+    a.ldr_uoff(3, 1, 8)
+    a.ldr_uoff(4, 2, 8)
+    a.cmp_reg(3, 4)
+    a.b_cond("eq", "close_both_exit_6")
+
+    a.label("alias_ok")
     a.ldr_uoff(0, 21, WS_N_RC)
     a.movz(1, 72)
     a.mul(2, 0, 1)
@@ -3062,6 +3448,12 @@ def emit_program() -> tuple[bytes, int]:
     a.lsl_imm(1, 1, 1)
     emit_finiteness_loop(a, 0, 1, "close_both_exit_14")
 
+    # Phase 3 (after validated finite compute): defer ftruncate until right before write!
+    a.ldr_uoff(0, 21, WS_OUT_FD)
+    a.movz(1, 0)
+    emit_syscall(a, SYS_FTRUNCATE)
+    a.b_cond("cs", "close_both_exit_7")
+
     a.movz(25, 0)
     a.ldr_uoff(26, 21, WS_OUT_LEN)
     a.label("write_lp")
@@ -3099,11 +3491,17 @@ def emit_program() -> tuple[bytes, int]:
         a.label(f"exit_{code}")
         emit_exit_code(a, code)
 
-    for code in (3, 4):
+    for code in (3, 4, 8):
         a.label(f"close_in_exit_{code}")
         a.ldr_uoff(0, 21, WS_IN_FD)
         emit_syscall(a, SYS_CLOSE)
         emit_exit_code(a, code)
+
+    a.label("close_in_exit_x27")
+    a.ldr_uoff(0, 21, WS_IN_FD)
+    emit_syscall(a, SYS_CLOSE)
+    a.mov_reg(0, 27)
+    emit_syscall(a, SYS_EXIT)
 
     for code in (5, 6, 7, 8, 14, 15):
         a.label(f"close_both_exit_{code}")

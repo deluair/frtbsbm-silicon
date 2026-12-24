@@ -641,6 +641,14 @@ class Asm:
         # FCMGT Vd.2D, Vn.2D, #0.0: 0x4EE0C800 | (vn<<5) | vd
         self.emit(0x4EE0C800 | (_chk_vec(vn) << 5) | _chk_vec(vd))
 
+    def fcmgt_2d(self, vd: int, vn: int, vm: int) -> None:
+        # FCMGT Vd.2D, Vn.2D, Vm.2D: 0x6EE0E400 | (vm<<16) | (vn<<5) | vd
+        self.emit(0x6EE0E400 | (_chk_vec(vm) << 16) | (_chk_vec(vn) << 5) | _chk_vec(vd))
+
+    def fcmeq_2d(self, vd: int, vn: int, vm: int) -> None:
+        # FCMEQ Vd.2D, Vn.2D, Vm.2D: 0x4E60E400 | (vm<<16) | (vn<<5) | vd
+        self.emit(0x4E60E400 | (_chk_vec(vm) << 16) | (_chk_vec(vn) << 5) | _chk_vec(vd))
+
     # ------------------------------------------------------------------
     # Link / Finalize & Emit Standalone Mach-O 64-bit Executable
     # ------------------------------------------------------------------
@@ -684,7 +692,7 @@ def build_macho_arm64(code_plus_pool: bytes, code_len: int) -> bytes:
     """Wrap raw ARM64 code + const pool into a standalone PIE Mach-O (ZERO dylibs)."""
     page = 0x4000
     text_vm = 0x100000000
-    code_off = 0x1000
+    code_off = 0x0400
     text_end = code_off + len(code_plus_pool)
     text_pages = (text_end + page - 1) // page
     text_size = text_pages * page

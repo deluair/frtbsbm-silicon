@@ -73,12 +73,18 @@ typedef struct {
     const double *delta_rw;
     const double *vega_rw;
     const double *curv_rw;
+    const double *curv_rw_dn;
     const double *rho_pool;
     const double *gamma_d_pool;
     const double *gamma_v_pool;
     const double *gamma_c_pool;
     const double *port_data;
     size_t port_stride_f64;
+    size_t rho_tot;
+    size_t gd_tot;
+    size_t gv_tot;
+    size_t gc_tot;
+    size_t gamma_tot;
     size_t gamma_d_off[FRTB_MAX_RC];
     size_t gamma_v_off[FRTB_MAX_RC];
     size_t gamma_c_off[FRTB_MAX_RC];
@@ -100,6 +106,12 @@ static inline int is_finite_f64(double x) {
     uint64_t u;
     memcpy(&u, &x, sizeof(u));
     return ((u >> 52) & 0x7FFULL) != 0x7FFULL;
+}
+
+/* Strictly propagate NaN/+Inf/-Inf while flooring finite negative values at 0. */
+static inline double safe_sqrt_pos(double q) {
+    if (!is_finite_f64(q)) return NAN;
+    return q > 0.0 ? sqrt(q) : 0.0;
 }
 
 static inline int check_all_finite(const double *p, size_t n) {
@@ -206,7 +218,7 @@ static int validate_and_parse(const uint8_t *buf, size_t len, ParsedInput *out) 
         if (sd != rd->d_rcnt || sv != rd->v_rcnt || sc != rd->c_rcnt) return 10;
     }
 
-    size_t rw_elems = (size_t)h->total_delta_rf + h->total_vega_rf + h->total_curv_rf;
+    size_t rw_elems = (size_t)h->total_delta_rf + h->total_vega_rf + 2ULL * h->total_curv_rf;
     size_t gamma_tot = gd_tot + gv_tot + gc_tot;
     size_t port_stride = (size_t)h->total_delta_rf + h->total_vega_rf + 4ULL * h->total_curv_rf + 2ULL;
     size_t port_elems = (size_t)h->n_portfolios * port_stride;
@@ -220,12 +232,18 @@ static int validate_and_parse(const uint8_t *buf, size_t len, ParsedInput *out) 
     out->delta_rw = (const double *)(buf + off);
     out->vega_rw = out->delta_rw + h->total_delta_rf;
     out->curv_rw = out->vega_rw + h->total_vega_rf;
-    out->rho_pool = out->curv_rw + h->total_curv_rf;
+    out->curv_rw_dn = out->curv_rw + h->total_curv_rf;
+    out->rho_pool = out->curv_rw_dn + h->total_curv_rf;
     out->gamma_d_pool = out->rho_pool + rho_tot;
     out->gamma_v_pool = out->gamma_d_pool + gd_tot;
     out->gamma_c_pool = out->gamma_v_pool + gv_tot;
     out->port_data = out->gamma_c_pool + gc_tot;
     out->port_stride_f64 = port_stride;
+    out->rho_tot = rho_tot;
+    out->gd_tot = gd_tot;
+    out->gv_tot = gv_tot;
+    out->gc_tot = gc_tot;
+    out->gamma_tot = gamma_tot;
 
     /* Finiteness check across ALL input float64s (exit 12) */
     if (!check_all_finite(out->delta_rw, total_f64)) return 12;
@@ -280,9 +298,10 @@ static int check_output_finiteness(const uint8_t *out_buf, const FrtbHeader *h) 
     return check_all_finite((const double *)(out_buf + e_off), e_cnt);
 }
 
-static inline int io_open_and_load(
+/* Phase 1: open & read input into private buffer BEFORE touching output file. */
+static inline int io_open_and_load_input(
     int argc, char **argv,
-    int *in_fd_out, int *out_fd_out,
+    int *in_fd_out, struct stat *in_st_out,
     uint8_t **in_buf_out, size_t *in_len_out
 ) {
     if (argc != 3) return 1;
@@ -294,33 +313,10 @@ static inline int io_open_and_load(
         close(in_fd);
         return 3;
     }
-    /* TOCTOU-free aliasing guard: NO O_TRUNC! */
-    int out_fd = open(argv[2], O_WRONLY | O_CREAT, 0644);
-    if (out_fd < 0) {
-        close(in_fd);
-        return 4;
-    }
-    struct stat out_st;
-    if (fstat(out_fd, &out_st) != 0) {
-        close(in_fd);
-        close(out_fd);
-        return 5;
-    }
-    if (in_st.st_dev == out_st.st_dev && in_st.st_ino == out_st.st_ino) {
-        close(in_fd);
-        close(out_fd);
-        return 6;
-    }
-    if (ftruncate(out_fd, 0) != 0) {
-        close(in_fd);
-        close(out_fd);
-        return 7;
-    }
     size_t len = (size_t)in_st.st_size;
     uint8_t *buf = (uint8_t *)mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (buf == MAP_FAILED) {
         close(in_fd);
-        close(out_fd);
         return 8;
     }
     size_t got = 0;
@@ -330,19 +326,47 @@ static inline int io_open_and_load(
             if (n < 0 && errno == EINTR) continue;
             munmap(buf, len);
             close(in_fd);
-            close(out_fd);
             return 8;
         }
         got += (size_t)n;
     }
     *in_fd_out = in_fd;
-    *out_fd_out = out_fd;
+    *in_st_out = in_st;
     *in_buf_out = buf;
     *in_len_out = len;
     return 0;
 }
 
-static inline int io_write_and_close(int in_fd, int out_fd, const uint8_t *out_buf, size_t out_len) {
+/* Phase 2 (after input validation): open output with NO O_TRUNC, fstat + alias guard.
+ * ftruncate(out_fd, 0) is deferred until Phase 3 AFTER compute & finiteness checks pass!
+ */
+static inline int io_open_output_checked(
+    const char *out_path, const struct stat *in_st, int *out_fd_out
+) {
+    int out_fd = open(out_path, O_WRONLY | O_CREAT, 0644);
+    if (out_fd < 0) return 4;
+    struct stat out_st;
+    if (fstat(out_fd, &out_st) != 0 || (out_st.st_mode & S_IFMT) == S_IFCHR) {
+        close(out_fd);
+        return 5;
+    }
+    if (in_st->st_dev == out_st.st_dev && in_st->st_ino == out_st.st_ino) {
+        close(out_fd);
+        return 6;
+    }
+    *out_fd_out = out_fd;
+    return 0;
+}
+
+/* Phase 3 (after validated finite compute): truncate, write full output, and check close. */
+static inline int io_truncate_write_and_close(
+    int in_fd, int out_fd, const uint8_t *out_buf, size_t out_len
+) {
+    if (ftruncate(out_fd, 0) != 0) {
+        close(in_fd);
+        close(out_fd);
+        return 7;
+    }
     size_t sent = 0;
     while (sent < out_len) {
         ssize_t n = write(out_fd, out_buf + sent, out_len - sent);

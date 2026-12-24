@@ -36,9 +36,10 @@ assert OUT_HEADER_SIZE == 64
 @dataclass(frozen=True)
 class BucketSpec:
     rf_count: int
-    rw: np.ndarray            # shape (rf_count,) float64
+    rw: np.ndarray            # shape (rf_count,) float64 (upward RW for curvature)
     rho: np.ndarray           # shape (rf_count, rf_count) float64
     is_other: bool = False
+    rw_dn: np.ndarray | None = None  # optional downward RW (MAR21.99 FAQ2); defaults to rw
 
 
 @dataclass(frozen=True)
@@ -112,6 +113,7 @@ def encode_input(batch: PortfolioBatch) -> bytes:
     delta_rw_parts: list[np.ndarray] = []
     vega_rw_parts: list[np.ndarray] = []
     curv_rw_parts: list[np.ndarray] = []
+    curv_rw_dn_parts: list[np.ndarray] = []
     rho_parts: list[np.ndarray] = []
     gamma_d_parts: list[np.ndarray] = []
     gamma_v_parts: list[np.ndarray] = []
@@ -149,7 +151,10 @@ def encode_input(batch: PortfolioBatch) -> bytes:
         for b in rc.curv_buckets:
             rf = b.rf_count
             c_bdescs.append((c_roff, rf, BUCKET_FLAG_OTHER if b.is_other else 0, rho_off))
-            curv_rw_parts.append(np.asarray(b.rw, dtype=np.float64).reshape(rf))
+            rw_up = np.asarray(b.rw, dtype=np.float64).reshape(rf)
+            rw_dn = rw_up if b.rw_dn is None else np.asarray(b.rw_dn, dtype=np.float64).reshape(rf)
+            curv_rw_parts.append(rw_up)
+            curv_rw_dn_parts.append(rw_dn)
             rho_parts.append(np.asarray(b.rho, dtype=np.float64).reshape(rf * rf))
             c_roff += rf
             rho_off += rf * rf
@@ -205,6 +210,7 @@ def encode_input(batch: PortfolioBatch) -> bytes:
     buf += _cat(delta_rw_parts)
     buf += _cat(vega_rw_parts)
     buf += _cat(curv_rw_parts)
+    buf += _cat(curv_rw_dn_parts)
     buf += _cat(rho_parts)
     buf += _cat(gamma_d_parts + gamma_v_parts + gamma_c_parts)
 

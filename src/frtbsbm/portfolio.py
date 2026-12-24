@@ -1,17 +1,24 @@
 """Real US Dealer Bank (FDIC Q3 2026) + FRED (Dec 2026) FRTB MAR21 portfolio builder.
 
-All inputs come strictly from pinned primary files in data/raw/:
+Primary public inputs come from pinned files in data/raw/:
 - fdic_dealers_q3_2026.json: Q3 2026 Call Reports (ACTIVE:1 AND INSFDIC:1)
-- fred_*.csv: Dec 2026 H.15 Treasury curve, ICE BofA IG/HY OAS, H.10 FX, S&P 500, VIX, WTI
+- fred_*.csv: Dec 2026 H.15 Treasury curve, ICE BofA IG/HY OAS, H.10 FX
+  (EUR/USD, USD/JPY, GBP/USD), S&P 500, VIX, WTI crude oil
 
-Mapping disclosure:
+Mapping & modeling assumptions disclosure:
 Public FDIC Call Reports disclose aggregate trading assets (TRADE), trading liabilities
 (TRADEL), foreign-office trading assets (TRFOR), and total derivative notional (OBSDIR),
-not individual trading-desk risk-factor sensitivities. This module scales a transparent
-multi-asset institutional trading book (GIRR 50%, CSR non-sec 22%, Equity 14%, FX 10%,
-Commodity 4% of gross trading footprint) to each bank's exact reported TRADE/TRADEL/TRFOR
-and evaluates analytical PV01, CS01, Black-Scholes, and Black-76 sensitivities and exact
-re-priced upward/downward curvature shocks at Dec 2026 FRED market levels.
+not desk-level risk-factor sensitivities. This module maps each bank's reported Call
+Report footprint into a reproducible multi-asset institutional book:
+- Asset-class weights of adjusted net book: GIRR 50%, CSR non-sec 22%, Equity 14%,
+  Commodity 4%, and FX 6.5%-12.5% (0.10 * (0.5 + fx_share), fx_share in [0.15, 0.75]).
+- Hardcoded implied vols: GIRR normal vol 0.0085 (85 bps), Commodity 0.30, FX 0.095
+  (Equity vol uses pinned FRED VIXCLS).
+- Hardcoded non-H.10 FX spots: USD/CHF = 1.12, USD/CAD = 0.72, USD/CLP = 0.0011.
+- Yield/spot proxies: US Treasury H.15 curve applied across USD/EUR/JPY/GBP GIRR curves;
+  WTI crude spot (DCOILWTICO) used as spot proxy for Natural Gas and Gold options.
+- RRAO gross notionals are assumed fractions of OBSDIR (1.5 bps exotic, 12 bps other).
+- Default Risk Charge (MAR22 DRC) and CSR securitisations (MAR21.58-71) are excluded.
 """
 from __future__ import annotations
 
@@ -189,16 +196,27 @@ def _bs_call(spot: float, strike: float, rate: float, vol: float, t: float) -> t
     return price, delta_s, vega_s
 
 
-def build_mar21_topology() -> tuple[list[RiskClassSpec], list[str], list[str]]:
-    """Build exact 5-risk-class Basel MAR21 topology (160 delta, 64 vega, 40 curv RFs)."""
+def build_mar21_topology(mkt: MarketSnapshot | None = None) -> tuple[list[RiskClassSpec], list[str], list[str]]:
+    """Build 5-risk-class Basel MAR21 topology (160 delta, 60 vega, 36 curv RFs).
+
+    Strictly enforces:
+    - MAR21.8: one GIRR curvature risk factor per currency (all curves shifted together)
+    - MAR21.8 & MAR21.13: prescribed vega option maturities only {0.5, 1, 3, 5, 10}
+    - MAR21.83: commodity delivery-location factor 0.999 applied only when delivery
+      location differs (distinct commodity grades), not for tenor-only pairs
+    - MAR21.99 FAQ2: CSR downward curvature RW capped at min(RW_k, OAS) when
+      shocked credit spreads are floored at zero
+    """
+    if mkt is None:
+        mkt = load_market_snapshot()
     delta_labels: list[str] = []
     vega_labels: list[str] = []
 
-    # --- 1. GIRR: 4 currencies x 16 delta RFs (8 tenors x 2 curves), 24 vega, 8 curv ---
+    # --- 1. GIRR: 4 currencies x 16 delta RFs (8 tenors x 2 curves), 20 vega, 4 curv ---
     girr_d_buckets: list[BucketSpec] = []
     girr_v_buckets: list[BucketSpec] = []
     girr_c_buckets: list[BucketSpec] = []
-    vega_expiries_6 = (0.5, 1.0, 2.0, 3.0, 5.0, 10.0)
+    vega_expiries_5 = (0.5, 1.0, 3.0, 5.0, 10.0)  # MAR21.8 prescribed maturities only
 
     for ccy in GIRR_CURRENCIES:
         rws = np.array([girr_delta_rw(t, ccy) for _c in range(2) for t in GIRR_8_TENORS], dtype=np.float64)
@@ -214,21 +232,21 @@ def build_mar21_topology() -> tuple[list[RiskClassSpec], list[str], list[str]]:
             for t in GIRR_8_TENORS:
                 delta_labels.append(f"GIRR:{ccy}:{cname}:{t:g}Y")
 
-        vrw = np.full(6, vega_rw("GIRR"), dtype=np.float64)
-        vrho = np.eye(6, dtype=np.float64)
-        for i in range(6):
-            for j in range(i + 1, 6):
+        vrw = np.full(5, vega_rw("GIRR"), dtype=np.float64)
+        vrho = np.eye(5, dtype=np.float64)
+        for i in range(5):
+            for j in range(i + 1, 5):
                 # MAR21.94: option maturity x underlying maturity (same underlying 10Y)
-                r = vega_opt_maturity_corr(vega_expiries_6[i], vega_expiries_6[j])
+                r = vega_opt_maturity_corr(vega_expiries_5[i], vega_expiries_5[j])
                 vrho[i, j] = vrho[j, i] = r
-        girr_v_buckets.append(BucketSpec(6, vrw, vrho))
-        for t in vega_expiries_6:
+        girr_v_buckets.append(BucketSpec(5, vrw, vrho))
+        for t in vega_expiries_5:
             vega_labels.append(f"GIRR_V:{ccy}:{t:g}Y")
 
-        crw = np.full(2, GIRR_CURV_RW_BASE / SQRT2, dtype=np.float64)
-        # Two curves in same currency: delta basis corr = 0.999 -> curvature corr = 0.999^2 (MAR21.100)
-        crho = np.array([[1.0, 0.999**2], [0.999**2, 1.0]], dtype=np.float64)
-        girr_c_buckets.append(BucketSpec(2, crw, crho))
+        # MAR21.8: single GIRR curvature risk factor per currency (all curves shifted together)
+        crw = np.array([GIRR_CURV_RW_BASE / SQRT2], dtype=np.float64)
+        crho = np.array([[1.0]], dtype=np.float64)
+        girr_c_buckets.append(BucketSpec(1, crw, crho))
 
     girr_dg = np.full((4, 4), GIRR_INTER_BUCKET_GAMMA, dtype=np.float64)
     np.fill_diagonal(girr_dg, 1.0)
@@ -258,8 +276,17 @@ def build_mar21_topology() -> tuple[list[RiskClassSpec], list[str], list[str]]:
             for t in csr_tenors:
                 delta_labels.append(f"CSR:B{b}:N{n+1}:{t:g}Y")
 
+        oas = (mkt.hy_oas_pct if b == 18 else mkt.ig_oas_pct) / 100.0
+        rw_dn_val = min(rw_val, oas)  # MAR21.99 FAQ2: cap downward RW when spread is floored at 0
         crho = np.array([[1.0, rho_name**2], [rho_name**2, 1.0]], dtype=np.float64)
-        csr_c_buckets.append(BucketSpec(2, np.full(2, rw_val, dtype=np.float64), crho))
+        csr_c_buckets.append(
+            BucketSpec(
+                2,
+                np.full(2, rw_val, dtype=np.float64),
+                crho,
+                rw_dn=np.full(2, rw_dn_val, dtype=np.float64),
+            )
+        )
 
     # Vega on first 4 CSR buckets (IG Sov, IG Fin, IG Ind, IG Tech), 4 RFs (2 names x 2 expiries)
     csr_v_exp = (1.0, 5.0)
@@ -335,7 +362,8 @@ def build_mar21_topology() -> tuple[list[RiskClassSpec], list[str], list[str]]:
             gi, ti = divmod(i, 2)
             for j in range(i + 1, 4):
                 gj, tj = divmod(j, 2)
-                r = (1.0 if gi == gj else r_cty) * (1.0 if ti == tj else COMMODITY_RHO_TENOR) * COMMODITY_RHO_BASIS
+                # MAR21.83: rho_basis (0.999) applies only when delivery location differs (gi != gj)
+                r = (1.0 if gi == gj else r_cty * COMMODITY_RHO_BASIS) * (1.0 if ti == tj else COMMODITY_RHO_TENOR)
                 rho[i, j] = rho[j, i] = min(1.0, r)
         com_d_buckets.append(BucketSpec(4, np.full(4, rw_val, dtype=np.float64), rho))
         for g in range(2):
@@ -346,7 +374,7 @@ def build_mar21_topology() -> tuple[list[RiskClassSpec], list[str], list[str]]:
         com_c_buckets.append(BucketSpec(2, np.full(2, rw_val, dtype=np.float64), crho))
 
     com_v_ids = (2, 7)  # WTI & Gold options
-    com_v_exp = (0.5, 1.0, 2.0)
+    com_v_exp = (0.5, 1.0, 3.0)  # MAR21.13 prescribed maturities only
     for b in com_v_ids:
         vrho = np.eye(3, dtype=np.float64)
         for i in range(3):
@@ -391,8 +419,8 @@ def build_mar21_topology() -> tuple[list[RiskClassSpec], list[str], list[str]]:
 
     rcs = [girr_rc, csr_rc, eq_rc, com_rc, fx_rc]
     assert sum(b.rf_count for rc in rcs for b in rc.delta_buckets) == 160
-    assert sum(b.rf_count for rc in rcs for b in rc.vega_buckets) == 64
-    assert sum(b.rf_count for rc in rcs for b in rc.curv_buckets) == 40
+    assert sum(b.rf_count for rc in rcs for b in rc.vega_buckets) == 60
+    assert sum(b.rf_count for rc in rcs for b in rc.curv_buckets) == 36
     return rcs, delta_labels, vega_labels
 
 
@@ -406,11 +434,11 @@ def _bank_sensitivities(bank: DealerBank, mkt: MarketSnapshot) -> tuple[np.ndarr
     deriv_factor = min(max(math.log1p(bank.obsdir_m / max(bank.trade_m, 1.0)) / 5.0, 0.20), 1.0)
 
     s_delta = np.zeros(160, dtype=np.float64)
-    s_vega = np.zeros(64, dtype=np.float64)
-    cv0 = np.zeros(40, dtype=np.float64)
-    cvu = np.zeros(40, dtype=np.float64)
-    cvd = np.zeros(40, dtype=np.float64)
-    csd = np.zeros(40, dtype=np.float64)
+    s_vega = np.zeros(60, dtype=np.float64)
+    cv0 = np.zeros(36, dtype=np.float64)
+    cvu = np.zeros(36, dtype=np.float64)
+    cvd = np.zeros(36, dtype=np.float64)
+    csd = np.zeros(36, dtype=np.float64)
 
     # 1. GIRR (50% of net book across USD/EUR/JPY/GBP)
     # Rate DV01 sensitivity per unit decimal yield change: s_k = -Duration * Notional
@@ -429,26 +457,24 @@ def _bank_sensitivities(bank: DealerBank, mkt: MarketSnapshot) -> tuple[np.ndarr
                 # Sensitivity in $M per 1.0 (100%) rate shift, matching MAR21.42 decimal RW (e.g. 0.011)
                 s_delta[idx] = -curve_mult * (ccy_notional * tw) * mod_dur
                 idx += 1
-            # Curvature on 10Y embedded callable/swaption book (exact zero-coupon + short call convexity)
-            y10 = mkt.yields_pct[10.0] / 100.0
-            rw_c = GIRR_CURV_RW_BASE / SQRT2
-            opt_notional = 0.06 * ccy_notional * (0.6 if curve_idx == 0 else 0.4) * deriv_factor
-            # Short rate option convexity: V(y) = -opt_notional * 0.5 * 55 * (y-y0)^2 + linear
-            # Exact repricing of bond+embedded call (callable bond has negative convexity -> positive CVR loss)
-            v0 = opt_notional * math.exp(-10.0 * y10)
-            # Negative convexity adjustment from embedded call option
-            neg_conv = 140.0 * opt_notional
-            v_up = opt_notional * math.exp(-10.0 * (y10 + rw_c)) - 0.5 * neg_conv * (rw_c ** 2)
-            v_dn = opt_notional * math.exp(-10.0 * (y10 - rw_c)) - 0.5 * neg_conv * (rw_c ** 2)
-            s_lin = -10.0 * v0
-            cv0[cidx], cvu[cidx], cvd[cidx], csd[cidx] = v0, v_up, v_dn, s_lin
-            cidx += 1
+        # MAR21.8: single GIRR curvature risk factor per currency (all curves shifted together)
+        y10 = mkt.yields_pct[10.0] / 100.0
+        rw_c = GIRR_CURV_RW_BASE / SQRT2
+        opt_notional = 0.06 * ccy_notional * deriv_factor
+        v0 = opt_notional * math.exp(-10.0 * y10)
+        # Negative convexity adjustment from embedded call option
+        neg_conv = 140.0 * opt_notional
+        v_up = opt_notional * math.exp(-10.0 * (y10 + rw_c)) - 0.5 * neg_conv * (rw_c ** 2)
+        v_dn = opt_notional * math.exp(-10.0 * (y10 - rw_c)) - 0.5 * neg_conv * (rw_c ** 2)
+        s_lin = -10.0 * v0
+        cv0[cidx], cvu[cidx], cvd[cidx], csd[cidx] = v0, v_up, v_dn, s_lin
+        cidx += 1
 
-    # GIRR Vega (24 RFs: 4 ccys x 6 expiries)
+    # GIRR Vega (20 RFs: 4 ccys x 5 MAR21.8 prescribed expiries)
     vidx = 0
     ir_vol = 0.0085  # ~85 bps normal vol -> scaled vega
     for ci, cw in enumerate(ccy_weights):
-        for ei, exp in enumerate((0.5, 1.0, 2.0, 3.0, 5.0, 10.0)):
+        for ei, exp in enumerate((0.5, 1.0, 3.0, 5.0, 10.0)):
             sign = 1.0 if (ei % 3 != 2) else -0.45
             s_vega[vidx] = sign * 0.0018 * girr_book * cw * deriv_factor * math.sqrt(exp) * (ir_vol / 0.0085)
             vidx += 1
@@ -465,12 +491,16 @@ def _bank_sensitivities(bank: DealerBank, mkt: MarketSnapshot) -> tuple[np.ndarr
                 spread_dur = t / (1.0 + mkt.yields_pct[5.0] / 100.0 + oas)
                 s_delta[idx] = -n_mult * (csr_book * bw * tw) * spread_dur
                 idx += 1
-            # CSR curvature (2 names per bucket)
-            rw_c = CSR_NONSEC_DELTA_RW[b]
+            # CSR curvature (2 names per bucket), exact MAR21.99 FAQ2 treatment:
+            # upward shock uses uncapped rw_up; downward shock floors credit spread at 0
+            # and caps effective downward shift & linear delta adjustment at rw_dn = min(rw_up, oas).
+            rw_up = CSR_NONSEC_DELTA_RW[b]
+            rw_dn = min(rw_up, oas)
             opt_n = 0.04 * csr_book * bw * deriv_factor * (0.6 if n == 0 else 0.4)
             v0 = opt_n * math.exp(-5.0 * oas)
-            v_up = opt_n * math.exp(-5.0 * (oas + rw_c)) - 0.35 * opt_n * 25.0 * (rw_c ** 2)
-            v_dn = opt_n * math.exp(-5.0 * max(0.0, oas - rw_c)) - 0.35 * opt_n * 25.0 * (rw_c ** 2)
+            neg_conv_csr = 35.0 * opt_n
+            v_up = opt_n * math.exp(-5.0 * (oas + rw_up)) - 0.5 * neg_conv_csr * (rw_up ** 2)
+            v_dn = opt_n * math.exp(-5.0 * (oas - rw_dn)) - 0.5 * neg_conv_csr * (rw_dn ** 2)
             s_lin = -5.0 * v0
             cv0[cidx], cvu[cidx], cvd[cidx], csd[cidx] = v0, v_up, v_dn, s_lin
             cidx += 1
@@ -542,7 +572,7 @@ def _bank_sensitivities(bank: DealerBank, mkt: MarketSnapshot) -> tuple[np.ndarr
 
     for bi, b_idx in enumerate((0, 2)):
         bw = com_b_weights[b_idx]
-        for exp in (0.5, 1.0, 2.0):
+        for exp in (0.5, 1.0, 3.0):
             notional = 0.10 * com_book * bw * deriv_factor
             units = notional / mkt.wti_usd
             _, _, vs = _bs_call(mkt.wti_usd, mkt.wti_usd, r_usd, com_vol, exp)
@@ -582,7 +612,7 @@ def _bank_sensitivities(bank: DealerBank, mkt: MarketSnapshot) -> tuple[np.ndarr
         csd[cidx] = sign * units * ds0
         cidx += 1
 
-    assert idx == 160 and vidx == 64 and cidx == 40
+    assert idx == 160 and vidx == 60 and cidx == 36
     # RRAO gross notional (MAR23.8): small exotic fraction of OBSDIR + structured residual
     rrao_exotic = 0.00015 * bank.obsdir_m   # 1.5 bps of total derivatives notional as exotic underlying
     rrao_other = 0.0012 * bank.obsdir_m     # 12 bps as other residual risk (e.g. gap/correlation)
@@ -600,17 +630,17 @@ def build_empirical_batch(n_portfolios: int = 10_000, seed: int = 20261224) -> t
     """
     mkt = load_market_snapshot()
     dealers = load_fdic_dealers(top_n=10)
-    rcs, d_labels, v_labels = build_mar21_topology()
+    rcs, d_labels, v_labels = build_mar21_topology(mkt)
 
     n_banks = len(dealers)
     assert n_portfolios >= n_banks
 
     s_delta = np.zeros((n_portfolios, 160), dtype=np.float64)
-    s_vega = np.zeros((n_portfolios, 64), dtype=np.float64)
-    cv0 = np.zeros((n_portfolios, 40), dtype=np.float64)
-    cvu = np.zeros((n_portfolios, 40), dtype=np.float64)
-    cvd = np.zeros((n_portfolios, 40), dtype=np.float64)
-    csd = np.zeros((n_portfolios, 40), dtype=np.float64)
+    s_vega = np.zeros((n_portfolios, 60), dtype=np.float64)
+    cv0 = np.zeros((n_portfolios, 36), dtype=np.float64)
+    cvu = np.zeros((n_portfolios, 36), dtype=np.float64)
+    cvd = np.zeros((n_portfolios, 36), dtype=np.float64)
+    csd = np.zeros((n_portfolios, 36), dtype=np.float64)
     rrao_ex = np.zeros(n_portfolios, dtype=np.float64)
     rrao_ot = np.zeros(n_portfolios, dtype=np.float64)
 
@@ -633,8 +663,8 @@ def build_empirical_batch(n_portfolios: int = 10_000, seed: int = 20261224) -> t
         # Mix directional books (High corr binds) and hedged/spread books (Low corr binds!)
         hedge_mode = (np.arange(rem) % 3)  # 0: directional, 1: curve/basis hedged, 2: cross-bucket long/short
         d_scale = rng.normal(1.0, 0.22, size=(rem, 160))
-        v_scale = rng.normal(1.0, 0.25, size=(rem, 64))
-        c_scale = rng.uniform(0.65, 1.45, size=(rem, 40))
+        v_scale = rng.normal(1.0, 0.25, size=(rem, 60))
+        c_scale = rng.uniform(0.65, 1.45, size=(rem, 36))
 
         sd_rem = s_delta[base_idx] * d_scale
         # Mode 1: basis/curve-hedged RV desk (stronger offsetting legs -> Low correlation binds!)

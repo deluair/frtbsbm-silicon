@@ -173,11 +173,9 @@ def test_binding_scenario_transitions_low_med_high_and_other_bucket(binary: Path
     b_oth = BucketSpec(2, np.array([0.7, 0.7]), np.eye(2), is_other=True)
     rc = RiskClassSpec("TRANS", [b0, b1, b_oth], gamma, [], np.zeros((0, 0)), [], np.zeros((0, 0)))
 
-    # Portfolio 0: Hedged intra-bucket [+10, -10, 0, 0, +2, -3] -> Low correlation binds!
-    # Portfolio 1: Trigger MAR21.4(5)(b) in Med & High with [+10, +10, -10, -10, +1, -1] (rho=0.25? Let's make Med bind!)
-    # Portfolio 2: Directional [+10, +10, +10, +10, +2, -3] -> High correlation binds!
-    # For Portfolio 1 to bind Medium with rho=0.6:
-    # Let's check: with b0=[+10, -9] and b1=[+10, +10], actually let's use a 2-RC setup where RC0 binds Low and RC1 binds High, OR use rho=0.25!
+    # Portfolio 0: Hedged intra-bucket [+10, -10, 0, 0, +2, -3] -> Low correlation binds.
+    # Portfolio 1: Cross-bucket offset [+10, +10, -10, -10, +2, -3] -> Medium binds via MAR21.4(5)(b).
+    # Portfolio 2: Directional [+10, +10, +10, +10, +2, -3] -> High correlation binds.
     rho25 = np.array([[1.0, 0.25], [0.25, 1.0]])
     rc2 = RiskClassSpec(
         "TRANS2",
@@ -231,12 +229,9 @@ def test_curvature_per_scenario_direction_flip(binary: Path, tmp_path: Path) -> 
     """MAR21.5(3)(a): upward vs downward selection differs between Low and High scenarios.
 
     Bucket with rho2 = 0.6 -> rho_L = 0.45, rho_M = 0.60, rho_H = 0.75:
-      CVR^+ = [+10, -6] -> K_b^+ = sqrt(100 - 120*r): Low=sqrt(46)=6.782, High=sqrt(10)=3.162
-      CVR^- = [+4.5, +4.5] -> K_b^- = sqrt(40.5 + 40.5*r): Low=sqrt(58.725)=7.663?
-      Adjust CVR^- = [+4.0, +4.0] -> K_b^- = sqrt(32 + 32*r):
-        Low (r=0.45):  K^+ = sqrt(46) = 6.782 > K^- = sqrt(46.4) = 6.812 -> try CVR^- = [+3.8, +3.8]:
-          K^-^2 = 28.88*(1+r): Low=41.876 (6.471) < K^+ (6.782) -> UPWARD selected!
-          High (r=0.75): K^-^2 = 50.54 (7.109) > K^+^2 = 10 (3.162) -> DOWNWARD selected!
+      CVR^+ = [+10, -6]  -> K_b^+ = sqrt(100 - 120*r): Low = sqrt(46) = 6.782, High = sqrt(10) = 3.162.
+      CVR^- = [+3.8, +3.8] -> K_b^- = sqrt(28.88*(1+r)): Low = 6.471 (< K^+, upward selected),
+                                                         High = 7.109 (> K^+, downward selected).
     """
     rho2 = np.array([[1.0, 0.6], [0.6, 1.0]])
     b0 = BucketSpec(2, np.ones(2), rho2)
@@ -292,4 +287,138 @@ def test_4_portfolio_homogeneous_and_mixed_clipped_euler(binary: Path, tmp_path:
     assert list(out.binding_scen[4:7]) == [0, 1, 2]
     assert out.total_sa[7] == 0.0
     assert out.alt_spec_hits == 2  # port 5 Med + High
+
+
+@pytest.mark.parametrize("binary", BINARIES, ids=lambda p: p.name)
+def test_floored_bucket_euler_exact_zero_intra_derivative(binary: Path, tmp_path: Path) -> None:
+    """When Q_b <= 0 is floored at K_b = 0, d(K_b^2)/d(WS) == 0 (only g_b / K_rc remains).
+
+    Tests BOTH single-portfolio per-lane Euler (N=1) AND homogeneous 4-portfolio NEON
+    fast-path Euler (N=4), plus real empirical stress Portfolio 6083!
+    """
+    # Base corr is valid PSD; in High scenario (min(1, 1.25*r)), off-diagonals become
+    # (1.0, 1.0, 0.25), whose quadratic form on WS = [20, -10, -10] is:
+    #   400 + 100 + 100 + 2*(1*(-200) + 1*(-200) + 0.25*(+100)) = 600 - 750 = -150 < 0 -> K_0 = 0!
+    rho_base = np.array([
+        [1.0, 0.85, 0.85],
+        [0.85, 1.0, 0.20],
+        [0.85, 0.20, 1.0],
+    ])
+    b0 = BucketSpec(3, np.array([1.0, 1.0, 1.0]), rho_base)
+    b1 = BucketSpec(1, np.array([1.0]), np.array([[1.0]]))
+    gamma = np.array([[1.0, 0.5], [0.5, 1.0]])
+    rc = RiskClassSpec("FLOOR_EUL", [b0, b1], gamma, [], np.zeros((0, 0)), [], np.zeros((0, 0)))
+
+    # Bucket 0: WS = [20, -9, -9] -> S_0 = +2, Q_0^(H) = 400+81+81 + 2*(-180 - 180 + 0.25*81) = 562 - 679.5 = -117.5 < 0!
+    # Bucket 1: WS = [200] -> S_1 = +200, K_1 = 200
+    # High inter-bucket: g_H = 0.625 -> Q_rc = 0 + 40000 + 2*0.625*2*200 = 40500 -> K_rc = sqrt(40500) (High binds!)
+    # Low:  Q_0^(L) = 562 + 2*(0.7*(-360) + 0.15*81) = 82.3, g_L = 0.375 -> 82.3 + 40000 + 300 = 40382.3 < 40500!
+    # Exact Euler for Bucket 0 (floored): dK_rc/ds_k = 1.0 * (0.625 * 200) / sqrt(40500) = 125.0 / sqrt(40500) for ALL k=0,1,2!
+    row = np.array([20.0, -9.0, -9.0, 200.0])
+    for n_lanes in (1, 4):
+        s = np.tile(row, (n_lanes, 1))
+        batch = PortfolioBatch(
+            [rc], s, np.zeros((n_lanes, 0)),
+            np.zeros((n_lanes, 0)), np.zeros((n_lanes, 0)),
+            np.zeros((n_lanes, 0)), np.zeros((n_lanes, 0)),
+            np.zeros(n_lanes), np.zeros(n_lanes),
+        )
+        ref = run_reference(batch)
+        out = _run_bin(binary, batch, tmp_path, f"floor_eul_{n_lanes}")
+        _assert_parity(out, ref)
+
+        k_rc = math.sqrt(40500.0)
+        assert out.binding_scen[0] == 2  # High binds
+        assert abs(out.rc_delta[0, 0, 2] - k_rc) < 1e-12
+        # Bucket 0 floored: every RF derivative is strictly g_0 / K_rc (NO R*WS!)
+        expected_b0 = (0.625 * 200.0) / k_rc
+        np.testing.assert_allclose(out.euler_delta_p0[:3], [expected_b0] * 3, rtol=1e-12)
+        np.testing.assert_allclose(out.euler_delta_mean[:3], [expected_b0] * 3, rtol=1e-12)
+        # Euler's theorem holds to machine epsilon!
+        assert abs(float(np.dot(row, out.euler_delta_p0)) - k_rc) / k_rc < 1e-14
+
+    # Also verify real empirical stress Portfolio 6083 directly across all 3 binaries!
+    b_full, *_ = build_empirical_batch(6084)
+    p6083 = PortfolioBatch(
+        b_full.risk_classes,
+        b_full.s_delta[6083:6084], b_full.s_vega[6083:6084],
+        b_full.curv_v0[6083:6084], b_full.curv_vup[6083:6084],
+        b_full.curv_vdn[6083:6084], b_full.curv_sdelta[6083:6084],
+        b_full.rrao_exotic[6083:6084], b_full.rrao_other[6083:6084],
+        b_full.rrao_exotic_rw, b_full.rrao_other_rw,
+    )
+    ref6083 = run_reference(p6083)
+    out6083 = _run_bin(binary, p6083, tmp_path, "p6083")
+    _assert_parity(out6083, ref6083, rtol=1e-12, atol=1e-9)
+    bs = int(out6083.binding_scen[0])
+    d_true = float(np.sum(out6083.rc_delta[0, :, bs]))
+    d_eul = float(np.dot(p6083.s_delta[0], out6083.euler_delta_p0))
+    assert abs(d_eul - d_true) / d_true < 1e-13
+
+
+@pytest.mark.parametrize("binary", BINARIES, ids=lambda p: p.name)
+def test_mar21_99_faq2_csr_curvature_cap(binary: Path, tmp_path: Path) -> None:
+    """Verify exact MAR21.99 FAQ2 capped downward CSR RW across all 4 engines.
+
+    Case 0: Pure linear credit bond floored at 0 spread (oas=0.01 < rw_up=0.05 -> rw_dn=0.01)
+            must yield CVR^+ == 0 and CVR^- == 0 (ZERO artificial curvature!).
+    Case 1: Short credit option (negative convexity) with rw_up=0.05 uncapped and rw_dn=0.01 capped
+            must match exact analytical CVR^+ (using rw_up) and CVR^- (using rw_dn).
+    """
+    dummy_d = BucketSpec(1, np.array([0.0]), np.array([[1.0]]))
+    curv_b = BucketSpec(
+        1,
+        np.array([0.05]),
+        np.array([[1.0]]),
+        rw_dn=np.array([0.01]),
+    )
+    rc = RiskClassSpec("CSR_FAQ2", [dummy_d], np.array([[1.0]]), [], np.zeros((0, 0)), [curv_b], np.array([[1.0]]))
+
+    # Port 0: pure linear V(s) = 100 - 500*(s - 0.01) -> v_up(0.06)=75, v_dn(0.00)=105, s_lin=-500
+    # Port 1: linear + short-option convexity (-2000 * ds^2) ->
+    #   v_up = 75 - 2000*(0.05^2) = 70.0 -> CVR^+ = -(70 - 100 - 0.05*(-500)) = +5.0
+    #   v_dn = 105 - 2000*(0.01^2) = 104.8 -> CVR^- = -(104.8 - 100 + 0.01*(-500)) = +0.2
+    batch = PortfolioBatch(
+        [rc],
+        np.zeros((2, 1)),
+        np.zeros((2, 0)),
+        np.array([[100.0], [100.0]]),
+        np.array([[75.0], [70.0]]),
+        np.array([[105.0], [104.8]]),
+        np.array([[-500.0], [-500.0]]),
+        np.zeros(2),
+        np.zeros(2),
+    )
+    ref = run_reference(batch)
+    out = _run_bin(binary, batch, tmp_path, "faq2")
+    _assert_parity(out, ref)
+    np.testing.assert_allclose(out.rc_curv[0, 0], [0.0, 0.0, 0.0], atol=1e-13)
+    np.testing.assert_allclose(out.rc_curv[1, 0], [5.0, 5.0, 5.0], rtol=1e-12)
+
+
+def test_mar21_topology_compliance() -> None:
+    """Verify MAR21.8 single GIRR curvature/ccy, MAR21.13 prescribed vega tenors, MAR21.83 commodity rho."""
+    from frtbsbm.portfolio import build_mar21_topology
+
+    rcs, _d_labels, v_labels = build_mar21_topology()
+    girr_rc = rcs[0]
+    com_rc = rcs[3]
+
+    # MAR21.8: exactly 1 curvature risk factor per currency (4 currencies -> 4 buckets x 1 RF)
+    assert len(girr_rc.curv_buckets) == 4
+    assert all(b.rf_count == 1 for b in girr_rc.curv_buckets)
+
+    # MAR21.8 & MAR21.13: all vega option maturities strictly in {0.5, 1, 3, 5, 10} (NO 2Y!)
+    allowed_maturities = {"0.5Y", "1Y", "3Y", "5Y", "10Y"}
+    for lbl in v_labels:
+        mat = lbl.split(":")[-1]
+        assert mat in allowed_maturities, f"Non-prescribed vega maturity in {lbl}"
+
+    # MAR21.83: same commodity grade/delivery location, different tenor -> rho = 0.99 (NO 0.999 basis penalty!)
+    for b in com_rc.delta_buckets:
+        assert abs(b.rho[0, 1] - 0.99) < 1e-15
+        assert abs(b.rho[2, 3] - 0.99) < 1e-15
+        # Different delivery location & same tenor -> r_cty * 0.999
+        assert b.rho[0, 2] < 0.99
+
 

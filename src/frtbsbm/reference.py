@@ -4,14 +4,16 @@ Implements:
 - MAR21.4: Delta & Vega intra-bucket and inter-bucket quadratic forms
 - MAR21.4(5)(b): Alternative specification S_b = max(min(sum WS_k, K_b), -K_b)
   whenever the inter-bucket radical is negative
-- MAR21.5: Curvature asymmetric shocks, psi(x, y) sign indicator, per-scenario
-  upward/downward bucket selection (including tie-break MAR21.5(3)(a)(iii)),
-  and squared correlations rho^2 / gamma^2 (MAR21.100-21.101)
+- MAR21.5: Curvature asymmetric shocks (including MAR21.99 FAQ2 capped downward
+  CSR risk weights), psi(x, y) sign indicator, per-scenario upward/downward
+  bucket selection (including tie-break MAR21.5(3)(a)(iii)), and squared
+  correlations rho^2 / gamma^2 (MAR21.100-21.101)
 - MAR21.6: Low / Medium / High correlation scenarios
 - MAR21.7: Portfolio-level SBM = max_s sum_rc (Delta + Vega + Curvature)
   and standalone risk-class sum sum_rc max_s (Delta + Vega + Curvature)
 - MAR23.8: Residual Risk Add-On (RRAO)
-- Exact Euler marginal capital attribution d(Delta^(s*))/ds_k, d(Vega^(s*))/ds_k
+- Exact Euler marginal capital attribution for Delta and Vega only:
+  d(Delta^(s*))/ds_k, d(Vega^(s*))/ds_k (excluding Curvature and RRAO)
 """
 from __future__ import annotations
 
@@ -21,6 +23,13 @@ import time
 import numpy as np
 
 from .wire import BucketSpec, EngineOutput, PortfolioBatch
+
+
+def _sqrt_pos(q: float) -> float:
+    """Square root floored at 0 while strictly propagating NaN/Inf."""
+    if math.isnan(q):
+        return q
+    return math.sqrt(q) if q > 0.0 else 0.0
 
 
 def _scale_corr(mat: np.ndarray, scen: int) -> np.ndarray:
@@ -72,7 +81,7 @@ def _delta_or_vega_rc(
             else:
                 r = _scale_corr(b.rho, s)
                 q = float(ws @ r @ ws)
-                kb[bi] = math.sqrt(q) if q > 0.0 else 0.0
+                kb[bi] = _sqrt_pos(q)
 
         g = _scale_corr(gamma_base, s)
         # Normal inter-bucket aggregation MAR21.4(5)(a)
@@ -101,7 +110,7 @@ def _delta_or_vega_rc(
                         continue
                     cross_alt += g[bi, ci] * s_eff[bi] * s_eff[ci]
             q_rc = float(np.sum(kb * kb)) + 2.0 * cross_alt
-        caps[s] = math.sqrt(q_rc) if q_rc > 0.0 else 0.0
+        caps[s] = _sqrt_pos(q_rc)
         states.append((kb, s_eff, sb, used_alt))
 
     return caps, alt_bits, states
@@ -154,6 +163,10 @@ def _euler_rc(
                     sigma = 1.0 if sb[bi] > 0.0 else -1.0
                     scale = (1.0 + sigma * gb[bi] / kb[bi]) / cap
                     grad[off : off + rf] = b.rw * (r_ws * scale)
+            elif kb[bi] <= 0.0:
+                # Floored intra-bucket quadratic (Q_b <= 0 -> K_b = 0):
+                # d(K_b^2)/d(WS) = 0; only the inter-bucket S_b * g_b term contributes.
+                grad[off : off + rf] = b.rw * (gb[bi] / cap)
             else:
                 grad[off : off + rf] = b.rw * ((r_ws + gb[bi]) / cap)
         off += rf
@@ -179,10 +192,12 @@ def _curv_rc(
     off = 0
     for b in buckets:
         sl = slice(off, off + b.rf_count)
-        # MAR21.5(2): CVR^+ = -(V(x^{RW+}) - V(x) - RW * s_k)
-        #             CVR^- = -(V(x^{RW-}) - V(x) + RW * s_k)
+        rw_dn = b.rw if b.rw_dn is None else b.rw_dn
+        # MAR21.5(2) + MAR21.99 FAQ2:
+        #   CVR^+ = -(V(x^{RW+}) - V(x) - RW^+ * s_k)
+        #   CVR^- = -(V(x^{RW-}) - V(x) + RW^- * s_k)
         cvr_up_list.append(-(vup[sl] - v0[sl] - b.rw * sdelta[sl]))
-        cvr_dn_list.append(-(vdn[sl] - v0[sl] + b.rw * sdelta[sl]))
+        cvr_dn_list.append(-(vdn[sl] - v0[sl] + rw_dn * sdelta[sl]))
         off += b.rf_count
 
     caps = np.zeros(3, dtype=np.float64)
@@ -208,7 +223,7 @@ def _curv_rc(
                             cl = float(cv[l])
                             if not (ck < 0.0 and cl < 0.0):
                                 q += 2.0 * float(r_mat[k, l]) * ck * cl
-                    return math.sqrt(q) if q > 0.0 else 0.0
+                    return _sqrt_pos(q)
 
                 ku = _bucket_q(cu)
                 kd = _bucket_q(cd)
@@ -216,7 +231,10 @@ def _curv_rc(
             # MAR21.5(3)(a): select upward or downward per scenario, with tie-break (iii)
             sum_u = float(np.sum(cu))
             sum_d = float(np.sum(cd))
-            if ku > kd or (ku == kd and sum_u > sum_d):
+            if math.isnan(ku) or math.isnan(kd) or not math.isfinite(sum_u) or not math.isfinite(sum_d):
+                kb[bi] = float("nan")
+                sb[bi] = float("nan")
+            elif ku > kd or (ku == kd and sum_u > sum_d):
                 kb[bi] = ku
                 sb[bi] = sum_u
             else:
@@ -233,7 +251,7 @@ def _curv_rc(
                     continue
                 if not (sb[bi] < 0.0 and sb[ci] < 0.0):
                     q_rc += 2.0 * float(g[bi, ci]) * float(sb[bi]) * float(sb[ci])
-        caps[s] = math.sqrt(q_rc) if q_rc > 0.0 else 0.0
+        caps[s] = _sqrt_pos(q_rc)
 
     return caps
 
