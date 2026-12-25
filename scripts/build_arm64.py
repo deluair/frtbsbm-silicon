@@ -815,7 +815,7 @@ def emit_eval_dv4_rc(a: Asm) -> None:
 
     a.ldr_f64_const(28, 2.0)
     a.dup_2d_d0(28, 28)
-    a.eor_16b(29, 29, 29)
+    a.movi_2d_zero(29)
 
     a.movz(23, 0)       # bi
     a.movz(24, 0)       # rf_off_in_rc
@@ -845,10 +845,10 @@ def emit_eval_dv4_rc(a: Asm) -> None:
 
     # Pure FP/NEON 2-RF-at-a-time 128-bit load + zip1/zip2 transpose -> WS_BATCH_WS4!
     # Separate standard path (no dead fabs/fadd!) vs OTHER_BUCKET path!
-    a.eor_16b(16, 16, 16)   # sb01
-    a.eor_16b(17, 17, 17)   # sb23
-    a.eor_16b(18, 18, 18)   # diag01
-    a.eor_16b(19, 19, 19)   # diag23
+    a.movi_2d_zero(16)   # sb01
+    a.movi_2d_zero(17)   # sb23
+    a.movi_2d_zero(18)   # diag01
+    a.movi_2d_zero(19)   # diag23
 
     a.ldr_uoff(3, SP, 64, rn_is_sp=True)
     a.add_reg(3, 3, 24, lsl=5)   # ws4_bkt_base (also kept in x15 for quad form!)
@@ -858,10 +858,10 @@ def emit_eval_dv4_rc(a: Asm) -> None:
 
     a.cbnz(2, "dv4_ws_oth_init")
 
-    # Standard bucket (96%): skip dead fabs/abs_sum!
-    a.label("dv4_ws2_lp")
+    # Standard bucket (96%): skip dead fabs/abs_sum! (1-branch bottom-tested loop)
     a.cmp_imm(5, 2)
     a.b_cond("lo", "dv4_ws1_chk")
+    a.label("dv4_ws2_lp")
     a.ldr_q_post(6, 4, 16)       # (rw_k, rw_{k+1})
     a.ldr_q_post(8, 10, 16)      # p0[k, k+1]
     a.ldr_q_post(9, 11, 16)      # p1[k, k+1]
@@ -886,7 +886,8 @@ def emit_eval_dv4_rc(a: Asm) -> None:
     a.fmla_2d(18, 2, 2)
     a.fmla_2d(19, 3, 3)
     a.sub_imm(5, 5, 2)
-    a.b("dv4_ws2_lp")
+    a.cmp_imm(5, 2)
+    a.b_cond("hs", "dv4_ws2_lp")
 
     a.label("dv4_ws1_chk")
     a.cbz(5, "dv4_ws_std_dn")
@@ -924,10 +925,10 @@ def emit_eval_dv4_rc(a: Asm) -> None:
 
     # OTHER_BUCKET path: compute abs_sum and store to kb4[bi][L/M/H] (contiguous 96 B)
     a.label("dv4_ws_oth_init")
-    a.eor_16b(20, 20, 20)
-    a.eor_16b(21, 21, 21)
-    a.label("dv4_wso_lp")
+    a.movi_2d_zero(20)
+    a.movi_2d_zero(21)
     a.cbz(5, "dv4_wso_dn")
+    a.label("dv4_wso_lp")
     a.ldr_d_post(6, 4, 8)
     a.ldr_d_post(8, 10, 8)
     a.ldr_d_post(9, 11, 8)
@@ -944,8 +945,8 @@ def emit_eval_dv4_rc(a: Asm) -> None:
     a.fabs_2d(5, 1)
     a.fadd_2d(20, 20, 4)
     a.fadd_2d(21, 21, 5)
-    a.sub_imm(5, 5, 1)
-    a.b("dv4_wso_lp")
+    a.subs_imm(5, 5, 1)
+    a.b_cond("ne", "dv4_wso_lp")
     a.label("dv4_wso_dn")
     a.ldr_uoff(6, SP, 72, rn_is_sp=True)
     a.add_reg(6, 6, 23, lsl=5)
@@ -966,7 +967,7 @@ def emit_eval_dv4_rc(a: Asm) -> None:
     # ------------------------------------------------------------------
     a.label("dv4_quad_form")
     for vr in (16, 17, 20, 21, 22, 23, 24, 25, 26, 27, 30, 31):
-        a.eor_16b(vr, vr, vr)
+        a.movi_2d_zero(vr)
 
     a.add_imm_any(3, 21, WS_BKT_TRI_OFF)
     a.ldr_reg_lsl3(3, 3, 27)
@@ -976,10 +977,9 @@ def emit_eval_dv4_rc(a: Asm) -> None:
     a.movz(6, 0)                  # x6 = i
     a.movz(11, 24)                # triple byte stride = 24
 
+    a.cmp_imm(1, 3)
+    a.b_cond("lo", "dv4_i1_tail")
     a.label("dv4_i2_lp")
-    a.add_imm(7, 6, 3)
-    a.cmp_reg(7, 1)
-    a.b_cond("hi", "dv4_i1_tail")
     # rem_j = m - (i + 2) >= 1; row i has (rem_j + 1) triples -> row i+1 at x4 + (rem_j+1)*24
     a.add_imm(7, 6, 2)
     a.sub_reg(9, 1, 7)            # x9 = rem_j >= 1
@@ -989,8 +989,9 @@ def emit_eval_dv4_rc(a: Asm) -> None:
     a.ldp_q_off(8, 9, 5, 32)      # ws4[i+1]
 
     # Single (i, i+1) pair (advances x4 to (i, i+2))
-    a.ldr_q_post(10, 4, 16)
-    a.ldr_d_post(11, 4, 8)
+    a.ldr_q_uoff(10, 4, 0)
+    a.ldr_d_uoff(11, 4, 16)
+    a.add_imm(4, 4, 24)
     a.fmul_2d(4, 0, 8)
     a.fmul_2d(5, 1, 9)
     a.fmla_2d_elem(16, 4, 10, 0)
@@ -1004,10 +1005,12 @@ def emit_eval_dv4_rc(a: Asm) -> None:
     a.add_imm(8, 5, 64)
     a.label("dv4_i2_j_lp")
     a.ldp_q_post(2, 3, 8, 32)     # ws4[j] (reused by both rows!)
-    a.ldr_q_post(10, 4, 16)       # rho_tri[i, j] L,M
-    a.ldr_d_post(11, 4, 8)        # rho_tri[i, j] H
-    a.ldr_q_post(12, 10, 16)      # rho_tri[i+1, j] L,M
-    a.ldr_d_post(13, 10, 8)       # rho_tri[i+1, j] H
+    a.ldr_q_uoff(10, 4, 0)        # rho_tri[i, j] L,M
+    a.ldr_d_uoff(11, 4, 16)       # rho_tri[i, j] H
+    a.add_imm(4, 4, 24)
+    a.ldr_q_uoff(12, 10, 0)       # rho_tri[i+1, j] L,M
+    a.ldr_d_uoff(13, 10, 16)      # rho_tri[i+1, j] H
+    a.add_imm(10, 10, 24)
     a.fmul_2d(4, 0, 2)
     a.fmul_2d(5, 1, 3)
     a.fmul_2d(6, 8, 2)
@@ -1024,13 +1027,15 @@ def emit_eval_dv4_rc(a: Asm) -> None:
     a.fmla_2d_elem(27, 7, 12, 1)
     a.fmla_2d_elem(30, 6, 13, 0)
     a.fmla_2d_elem(31, 7, 13, 0)
-    a.sub_imm(9, 9, 1)
-    a.cbnz(9, "dv4_i2_j_lp")
+    a.subs_imm(9, 9, 1)
+    a.b_cond("ne", "dv4_i2_j_lp")
 
     a.mov_reg(4, 10)              # x10 now points directly to row i+2!
     a.add_imm(5, 5, 64)
     a.add_imm(6, 6, 2)
-    a.b("dv4_i2_lp")
+    a.add_imm(7, 6, 3)
+    a.cmp_reg(7, 1)
+    a.b_cond("ls", "dv4_i2_lp")
 
     # At most 1 final pair (m-2, m-1) when m is even!
     a.label("dv4_i1_tail")
@@ -1109,7 +1114,7 @@ def emit_eval_dv4_rc(a: Asm) -> None:
     # Accumulate diag_rc_L (v10,v11), diag_rc_M (v12,v13), diag_rc_H (v14,v15)
     # and cross_L (v16,v17), cross_M (v20,v21), cross_H (v22,v23)
     for vr in (10, 11, 12, 13, 14, 15, 16, 17, 20, 21, 22, 23):
-        a.eor_16b(vr, vr, vr)
+        a.movi_2d_zero(vr)
 
     # Gamma pointers for L, M, H
     a.ldr_uoff(3, 21, WS_GAMMA_SCEN)
@@ -1145,9 +1150,9 @@ def emit_eval_dv4_rc(a: Asm) -> None:
     a.ldp_q_off(0, 1, 11, 0)  # sb4[b][0..3]
     a.mul(13, 10, 2)          # b * nb
     a.add_imm(14, 10, 1)      # c = b + 1
-    a.label("dv4_is_c")
     a.cmp_reg(14, 2)
     a.b_cond("hs", "dv4_is_bn")
+    a.label("dv4_is_c")
     a.add_reg(15, 7, 14, lsl=4)
     a.ldr_w_uoff(12, 15, 8)
     a.cbnz(12, "dv4_is_cn")
@@ -1167,7 +1172,8 @@ def emit_eval_dv4_rc(a: Asm) -> None:
     a.fmla_2d_elem(23, 5, 8, 0)
     a.label("dv4_is_cn")
     a.add_imm(14, 14, 1)
-    a.b("dv4_is_c")
+    a.cmp_reg(14, 2)
+    a.b_cond("lo", "dv4_is_c")
     a.label("dv4_is_bn")
     a.add_imm(10, 10, 1)
     a.b("dv4_is_b")
@@ -1502,7 +1508,7 @@ def emit_eval_curv4_rc(a: Asm) -> None:
 
     a.ldr_f64_const(28, 2.0)
     a.dup_2d_d0(28, 28)
-    a.eor_16b(29, 29, 29)
+    a.movi_2d_zero(29)
 
     a.movz(23, 0)
     a.movz(24, 0)
@@ -1519,7 +1525,7 @@ def emit_eval_curv4_rc(a: Asm) -> None:
     a.ldr_w_uoff(2, 25, 8)
 
     for vr in range(16, 28):
-        a.eor_16b(vr, vr, vr)
+        a.movi_2d_zero(vr)
 
     a.ldr_uoff(14, SP, 48, rn_is_sp=True)
     a.add_reg(14, 14, 24, lsl=3)
@@ -1532,10 +1538,9 @@ def emit_eval_curv4_rc(a: Asm) -> None:
     a.add_reg(12, 12, 24, lsl=3)  # x12 = rw_dn ptr
     a.movz(6, 0)
 
-    # Pure FP/NEON ldr_d + zip1_2d (ZERO GPR->SIMD ins_d_x stalls!)
+    # Pure FP/NEON ldr_d + zip1_2d (ZERO GPR->SIMD ins_d_x stalls! 1-branch loop)
+    a.cbz(1, "cv4_fill_dn")
     a.label("cv4_fill_lp")
-    a.cmp_reg(6, 1)
-    a.b_cond("hs", "cv4_fill_dn")
     a.ldr_d_post(10, 5, 8)        # d10 = rw_up[k]
     a.ldr_d_post(12, 12, 8)       # d12 = rw_dn[k] (MAR21.99 FAQ2)
     a.add_reg(7, 14, 6, lsl=3)
@@ -1596,7 +1601,8 @@ def emit_eval_curv4_rc(a: Asm) -> None:
     a.fadd_2d(26, 26, 6)
     a.fadd_2d(27, 27, 7)
     a.add_imm(6, 6, 1)
-    a.b("cv4_fill_lp")
+    a.cmp_reg(6, 1)
+    a.b_cond("lo", "cv4_fill_lp")
 
     a.label("cv4_fill_dn")
     a.add_imm_any(10, 21, WS_SEFF_TMP)
@@ -1703,12 +1709,12 @@ def emit_eval_curv4_rc(a: Asm) -> None:
         ("u", WS_CU4, 64, 192),
         ("d", WS_CD4, 96, 288),
     ):
-        a.eor_16b(16, 16, 16)
-        a.eor_16b(17, 17, 17)
-        a.eor_16b(20, 20, 20)
-        a.eor_16b(21, 21, 21)
-        a.eor_16b(22, 22, 22)
-        a.eor_16b(23, 23, 23)
+        a.movi_2d_zero(16)
+        a.movi_2d_zero(17)
+        a.movi_2d_zero(20)
+        a.movi_2d_zero(21)
+        a.movi_2d_zero(22)
+        a.movi_2d_zero(23)
 
         a.add_imm_any(3, 21, WS_BKT_TRI_OFF)
         a.ldr_reg_lsl3(3, 3, 27)
@@ -1843,10 +1849,10 @@ def emit_eval_curv4_rc(a: Asm) -> None:
 
         a.add_imm_any(4, 21, kb_o)
         a.add_imm_any(5, 21, sb_o)
-        a.eor_16b(16, 16, 16)             # diag[0..1]
-        a.eor_16b(17, 17, 17)             # diag[2..3]
-        a.eor_16b(18, 18, 18)             # cross[0..1]
-        a.eor_16b(19, 19, 19)             # cross[2..3]
+        a.movi_2d_zero(16)             # diag[0..1]
+        a.movi_2d_zero(17)             # diag[2..3]
+        a.movi_2d_zero(18)             # cross[0..1]
+        a.movi_2d_zero(19)             # cross[2..3]
 
         a.movz(8, 0)                      # b = 0
         a.label(f"cv4_sb_{s_i}")
@@ -1865,9 +1871,9 @@ def emit_eval_curv4_rc(a: Asm) -> None:
         a.fcmlt_2d_zero(13, 1)
         a.mul(10, 8, 2)                   # b * nb
         a.add_imm(12, 8, 1)               # c = b + 1
-        a.label(f"cv4_sc_{s_i}")
         a.cmp_reg(12, 2)
         a.b_cond("hs", f"cv4_sb_{s_i}_n")
+        a.label(f"cv4_sc_{s_i}")
         a.add_reg(13, 7, 12, lsl=4)
         a.ldr_w_uoff(14, 13, 8)
         a.cbnz(14, f"cv4_sc_{s_i}_n")
@@ -1887,7 +1893,8 @@ def emit_eval_curv4_rc(a: Asm) -> None:
         a.fmla_2d_elem(19, 3, 6, 0)
         a.label(f"cv4_sc_{s_i}_n")
         a.add_imm(12, 12, 1)
-        a.b(f"cv4_sc_{s_i}")
+        a.cmp_reg(12, 2)
+        a.b_cond("lo", f"cv4_sc_{s_i}")
         a.label(f"cv4_sb_{s_i}_n")
         a.add_imm(8, 8, 1)
         a.b(f"cv4_sb_{s_i}")
@@ -2081,16 +2088,14 @@ def emit_euler4_fast_rc(a: Asm) -> None:
     a.label("e4_gb_b")
     a.cmp_reg(25, 6)
     a.b_cond("hs", "e4_gb_dn")
-    a.eor_16b(16, 16, 16)
-    a.eor_16b(17, 17, 17)
+    a.movi_2d_zero(16)
+    a.movi_2d_zero(17)
     a.add_reg(26, 8, 25, lsl=4)
     a.ldr_w_uoff(27, 26, 8)
     a.cbnz(27, "e4_gb_st")
     a.mul(26, 25, 6)                 # b * nb
     a.movz(27, 0)                    # c = 0
     a.label("e4_gb_c")
-    a.cmp_reg(27, 6)
-    a.b_cond("hs", "e4_gb_st")
     a.cmp_reg(27, 25)
     a.b_cond("eq", "e4_gb_cn")
     a.add_reg(28, 8, 27, lsl=4)
@@ -2104,7 +2109,8 @@ def emit_euler4_fast_rc(a: Asm) -> None:
     a.fmla_2d_elem(17, 1, 2, 0)
     a.label("e4_gb_cn")
     a.add_imm(27, 27, 1)
-    a.b("e4_gb_c")
+    a.cmp_reg(27, 6)
+    a.b_cond("lo", "e4_gb_c")
     a.label("e4_gb_st")
     a.add_reg(28, 24, 25, lsl=5)
     a.stp_q_off(16, 17, 28, 0)
@@ -2147,7 +2153,7 @@ def emit_euler4_fast_rc(a: Asm) -> None:
     a.fmul_2d(27, 27, 25)        # kb * inv_cap[2..3]
     a.fneg_2d(28, 26)
     a.fneg_2d(29, 27)
-    a.eor_16b(30, 30, 30)
+    a.movi_2d_zero(30)
     a.movz(10, 0)
     a.label("e4_oth_lp")
     a.cmp_reg(10, 2)
@@ -2220,23 +2226,21 @@ def emit_euler4_fast_rc(a: Asm) -> None:
     a.lsl_imm(11, 2, 3)          # row_stride = m * 8
     a.movz(10, 0)                # k = 0
 
+    a.cmp_imm(2, 4)
+    a.b_cond("lo", "e4_k2_chk")
     a.label("e4_k4_lp")
-    a.add_imm(12, 10, 4)
-    a.cmp_reg(12, 2)
-    a.b_cond("hi", "e4_k2_lp")
     a.mul(12, 10, 11)
     a.add_reg(12, 9, 12)         # row0
     a.add_reg(13, 12, 11)        # row1
     a.add_reg(0, 13, 11)         # row2
     a.add_reg(1, 0, 11)          # row3
     a.mov_reg(14, 25)            # ws4 ptr
-    a.mov_reg(15, 2)             # l_rem = m
+    a.mov_reg(15, 2)             # l_rem = m (>= 4 guaranteed here!)
     for vr in (16, 17, 18, 19, 20, 21, 22, 23):
-        a.eor_16b(vr, vr, vr)
+        a.movi_2d_zero(vr)
 
+    # 1-branch bottom-tested 4-col x 4-row inner loop (m >= 4 guaranteed!)
     a.label("e4_l4_4_lp")
-    a.cmp_imm(15, 4)
-    a.b_cond("lo", "e4_l2_4_lp")
     # 4 columns x 4 rows: ldp q fetches 4 row elements per load instruction!
     a.ldp_q_post(4, 8, 12, 32)   # row0[l..l+3]
     a.ldp_q_post(5, 9, 13, 32)   # row1[l..l+3]
@@ -2279,9 +2283,10 @@ def emit_euler4_fast_rc(a: Asm) -> None:
     a.fmla_2d_elem(22, 2, 11, 1)
     a.fmla_2d_elem(23, 3, 11, 1)
     a.sub_imm(15, 15, 4)
-    a.b("e4_l4_4_lp")
+    a.cmp_imm(15, 4)
+    a.b_cond("hs", "e4_l4_4_lp")
 
-    a.label("e4_l2_4_lp")
+    # Remainder < 4: at most one 2-col step!
     a.cmp_imm(15, 2)
     a.b_cond("lo", "e4_l1_4_chk")
     a.ldp_q_post(0, 1, 14, 32)   # ws4[l]
@@ -2307,7 +2312,6 @@ def emit_euler4_fast_rc(a: Asm) -> None:
     a.fmla_2d_elem(22, 2, 7, 1)
     a.fmla_2d_elem(23, 3, 7, 1)
     a.sub_imm(15, 15, 2)
-    a.b("e4_l2_4_lp")
 
     a.label("e4_l1_4_chk")
     a.cbz(15, "e4_k4_st")
@@ -2362,9 +2366,11 @@ def emit_euler4_fast_rc(a: Asm) -> None:
     a.fadd_2d(1, 1, 20)
     a.stp_q_off(0, 1, 13, 0)
     a.add_imm(10, 10, 4)
-    a.b("e4_k4_lp")
+    a.add_imm(12, 10, 4)
+    a.cmp_reg(12, 2)
+    a.b_cond("ls", "e4_k4_lp")
 
-    a.label("e4_k2_lp")
+    a.label("e4_k2_chk")
     a.add_imm(12, 10, 2)
     a.cmp_reg(12, 2)
     a.b_cond("hi", "e4_k1_chk")
@@ -2372,15 +2378,13 @@ def emit_euler4_fast_rc(a: Asm) -> None:
     a.add_reg(12, 9, 12)         # row0
     a.add_reg(13, 12, 11)        # row1
     a.mov_reg(14, 25)            # ws4 ptr
-    a.mov_reg(15, 2)             # l_rem = m
-    a.eor_16b(16, 16, 16)        # acc0_01 = 0 (masked by kb>0 then + gb4)
-    a.eor_16b(17, 17, 17)
-    a.eor_16b(18, 18, 18)
-    a.eor_16b(19, 19, 19)
+    a.mov_reg(15, 2)             # l_rem = m (>= 2 guaranteed here!)
+    a.movi_2d_zero(16)           # acc0_01 = 0 (masked by kb>0 then + gb4)
+    a.movi_2d_zero(17)
+    a.movi_2d_zero(18)
+    a.movi_2d_zero(19)
 
     a.label("e4_l2_lp")
-    a.cmp_imm(15, 2)
-    a.b_cond("lo", "e4_l1_chk")
     a.ldp_q_post(0, 1, 14, 32)   # ws4[l]
     a.ldp_q_post(2, 3, 14, 32)   # ws4[l+1]
     a.ldr_q_post(4, 12, 16)      # row0[l, l+1]
@@ -2394,7 +2398,8 @@ def emit_euler4_fast_rc(a: Asm) -> None:
     a.fmla_2d_elem(18, 2, 5, 1)
     a.fmla_2d_elem(19, 3, 5, 1)
     a.sub_imm(15, 15, 2)
-    a.b("e4_l2_lp")
+    a.cmp_imm(15, 2)
+    a.b_cond("hs", "e4_l2_lp")
 
     a.label("e4_l1_chk")
     a.cbz(15, "e4_k2_st")
@@ -2442,7 +2447,6 @@ def emit_euler4_fast_rc(a: Asm) -> None:
     a.fadd_2d(1, 1, 16)
     a.str_q_uoff(1, 13, 0)
     a.add_imm(10, 10, 2)
-    a.b("e4_k2_lp")
 
     # Odd final row k = m - 1
     a.label("e4_k1_chk")
@@ -2452,16 +2456,16 @@ def emit_euler4_fast_rc(a: Asm) -> None:
     a.add_reg(12, 9, 12)
     a.mov_reg(14, 25)
     a.mov_reg(15, 2)
-    a.eor_16b(16, 16, 16)
-    a.eor_16b(17, 17, 17)
-    a.label("e4_s_lp")
+    a.movi_2d_zero(16)
+    a.movi_2d_zero(17)
     a.cbz(15, "e4_s_st")
+    a.label("e4_s_lp")
     a.ldp_q_post(0, 1, 14, 32)
     a.ldr_d_post(4, 12, 8)
     a.fmla_2d_elem(16, 0, 4, 0)
     a.fmla_2d_elem(17, 1, 4, 0)
-    a.sub_imm(15, 15, 1)
-    a.b("e4_s_lp")
+    a.subs_imm(15, 15, 1)
+    a.b_cond("ne", "e4_s_lp")
     a.label("e4_s_st")
     a.and_16b(16, 16, 28)
     a.and_16b(17, 17, 29)
@@ -2646,8 +2650,6 @@ def emit_euler_single_rc(a: Asm) -> None:
     a.mul(12, 8, 11)
     a.movz(14, 0)
     a.label("eu_gb_c")
-    a.cmp_reg(14, 11)
-    a.b_cond("hs", "eu_gb_st")
     a.cmp_reg(14, 8)
     a.b_cond("eq", "eu_gb_cn")
     a.add_reg(15, 13, 14, lsl=4)
@@ -2659,7 +2661,8 @@ def emit_euler_single_rc(a: Asm) -> None:
     a.fmadd_d(0, 1, 2, 0)
     a.label("eu_gb_cn")
     a.add_imm(14, 14, 1)
-    a.b("eu_gb_c")
+    a.cmp_reg(14, 11)
+    a.b_cond("lo", "eu_gb_c")
     a.label("eu_gb_st")
     a.str_d_reg_lsl3(0, 7, 8)
     a.add_imm(8, 8, 1)
@@ -2685,15 +2688,16 @@ def emit_euler_single_rc(a: Asm) -> None:
     a.add_reg(6, 6, 24, lsl=3)
     a.add_imm_any(7, 21, WS_WS_EULER)
     a.mov_reg(8, 2)
-    a.label("eu_ws2")
     a.cmp_imm(8, 2)
     a.b_cond("lo", "eu_ws1")
+    a.label("eu_ws2")
     a.ldr_q_post(0, 5, 16)
     a.ldr_q_post(1, 6, 16)
     a.fmul_2d(0, 0, 1)
     a.str_q_post(0, 7, 16)
     a.sub_imm(8, 8, 2)
-    a.b("eu_ws2")
+    a.cmp_imm(8, 2)
+    a.b_cond("hs", "eu_ws2")
     a.label("eu_ws1")
     a.cbz(8, "eu_ws_dn")
     a.ldr_d_post(0, 5, 8)
@@ -2796,22 +2800,21 @@ def emit_euler_single_rc(a: Asm) -> None:
     a.add_reg(9, 9, 4, lsl=3)
     a.lsl_imm(11, 2, 3)
     a.movz(10, 0)
+    a.cmp_imm(2, 2)
+    a.b_cond("lo", "eu_k1_chk")
     a.label("eu_k2_lp")
-    a.add_imm(12, 10, 2)
-    a.cmp_reg(12, 2)
-    a.b_cond("hi", "eu_k1_chk")
     a.mul(12, 10, 11)
     a.add_reg(12, 9, 12)
     a.add_reg(13, 12, 11)
     a.add_imm_any(14, 21, WS_WS_EULER)
     a.mov_reg(15, 2)
-    a.eor_16b(16, 16, 16)
-    a.eor_16b(17, 17, 17)
-    a.eor_16b(18, 18, 18)
-    a.eor_16b(19, 19, 19)
-    a.label("eu_l4_lp")
+    a.movi_2d_zero(16)
+    a.movi_2d_zero(17)
+    a.movi_2d_zero(18)
+    a.movi_2d_zero(19)
     a.cmp_imm(15, 4)
-    a.b_cond("lo", "eu_l2_lp")
+    a.b_cond("lo", "eu_l2_chk")
+    a.label("eu_l4_lp")
     a.ldp_q_post(0, 1, 14, 32)
     a.ldp_q_post(2, 3, 12, 32)
     a.ldp_q_post(4, 5, 13, 32)
@@ -2820,8 +2823,9 @@ def emit_euler_single_rc(a: Asm) -> None:
     a.fmla_2d(18, 4, 0)
     a.fmla_2d(19, 5, 1)
     a.sub_imm(15, 15, 4)
-    a.b("eu_l4_lp")
-    a.label("eu_l2_lp")
+    a.cmp_imm(15, 4)
+    a.b_cond("hs", "eu_l4_lp")
+    a.label("eu_l2_chk")
     a.cmp_imm(15, 2)
     a.b_cond("lo", "eu_l1_chk")
     a.ldr_q_post(0, 14, 16)
@@ -2830,7 +2834,6 @@ def emit_euler_single_rc(a: Asm) -> None:
     a.fmla_2d(16, 2, 0)
     a.fmla_2d(18, 4, 0)
     a.sub_imm(15, 15, 2)
-    a.b("eu_l2_lp")
     a.label("eu_l1_chk")
     a.fadd_2d(16, 16, 17)
     a.fadd_2d(18, 18, 19)
@@ -2859,7 +2862,9 @@ def emit_euler_single_rc(a: Asm) -> None:
     a.str_q_uoff(16, 14, 0)
     a.label("eu_k2_np0")
     a.add_imm(10, 10, 2)
-    a.b("eu_k2_lp")
+    a.add_imm(12, 10, 2)
+    a.cmp_reg(12, 2)
+    a.b_cond("ls", "eu_k2_lp")
 
     a.label("eu_k1_chk")
     a.cmp_reg(10, 2)
@@ -2868,15 +2873,16 @@ def emit_euler_single_rc(a: Asm) -> None:
     a.add_reg(12, 9, 12)
     a.add_imm_any(14, 21, WS_WS_EULER)
     a.mov_reg(15, 2)
-    a.eor_16b(16, 16, 16)
-    a.label("eu_s2_lp")
+    a.movi_2d_zero(16)
     a.cmp_imm(15, 2)
     a.b_cond("lo", "eu_s1_chk")
+    a.label("eu_s2_lp")
     a.ldr_q_post(0, 14, 16)
     a.ldr_q_post(2, 12, 16)
     a.fmla_2d(16, 2, 0)
     a.sub_imm(15, 15, 2)
-    a.b("eu_s2_lp")
+    a.cmp_imm(15, 2)
+    a.b_cond("hs", "eu_s2_lp")
     a.label("eu_s1_chk")
     a.faddp_d(16, 16)
     a.cbz(15, "eu_s1_st")
@@ -3024,7 +3030,7 @@ def emit_program() -> tuple[bytes, int]:
 
     emit_mmap_anon(a, 9, "close_both_exit_8")
     a.mov_reg(20, 0)
-    a.eor_16b(0, 0, 0)
+    a.movi_2d_zero(0)
     a.mov_reg(1, 20)
     a.ldr_uoff(2, 21, WS_OUT_LEN)
     a.label("touch_out_lp")

@@ -74,16 +74,16 @@ static void prepack_correlations(const ParsedInput *pi, uint8_t *corr_buf, Prepa
 }
 
 static void eval_delta_or_vega_rc(
-    const BucketDesc *buckets,
+    const BucketDesc *restrict buckets,
     uint32_t nb,
     uint32_t bkt_global_base,
-    const double *rw_base,
-    const PrepackedCorr *pc,
+    const double *restrict rw_base,
+    const PrepackedCorr *restrict pc,
     size_t gamma_off,
-    const double *sens,
-    double *ws_cache,
+    const double *restrict sens,
+    double *restrict ws_cache,
     double caps_out[3],
-    uint32_t *alt_bits_out,
+    uint32_t *restrict alt_bits_out,
     double kb_save[3][FRTB_MAX_BUCKETS_PER_RC],
     double seff_save[3][FRTB_MAX_BUCKETS_PER_RC],
     double sb_save[FRTB_MAX_BUCKETS_PER_RC],
@@ -97,22 +97,28 @@ static void eval_delta_or_vega_rc(
     uint32_t rf_off = 0;
     for (uint32_t bi = 0; bi < nb; bi++) {
         uint32_t m = buckets[bi].rf_cnt;
-        double *ws = ws_cache + rf_off;
+        double *restrict ws = ws_cache + rf_off;
         double sb = 0.0;
-        double diag = 0.0;
-        double abs_sum = 0.0;
-        for (uint32_t k = 0; k < m; k++) {
-            double w = rw_base[rf_off + k] * sens[rf_off + k];
-            ws[k] = w;
-            sb += w;
-            diag += w * w;
-            abs_sum += fabs(w);
-        }
-        sb_save[bi] = sb;
         if (buckets[bi].bucket_flags & BUCKET_FLAG_OTHER) {
+            double abs_sum = 0.0;
+            for (uint32_t k = 0; k < m; k++) {
+                double w = rw_base[rf_off + k] * sens[rf_off + k];
+                ws[k] = w;
+                sb += w;
+                abs_sum += fabs(w);
+            }
+            sb_save[bi] = sb;
             kb_save[0][bi] = kb_save[1][bi] = kb_save[2][bi] = abs_sum;
         } else {
-            const double *tri = pc->rho_tri + pc->bkt_tri_off[bkt_global_base + bi];
+            double diag = 0.0;
+            for (uint32_t k = 0; k < m; k++) {
+                double w = rw_base[rf_off + k] * sens[rf_off + k];
+                ws[k] = w;
+                sb += w;
+                diag += w * w;
+            }
+            sb_save[bi] = sb;
+            const double *restrict tri = pc->rho_tri + pc->bkt_tri_off[bkt_global_base + bi];
             double off_l = 0.0, off_m = 0.0, off_h = 0.0;
             for (uint32_t i = 0; i < m; i++) {
                 double wi = ws[i];
@@ -175,19 +181,19 @@ static void eval_delta_or_vega_rc(
 }
 
 static void eval_euler_rc(
-    const BucketDesc *buckets,
+    const BucketDesc *restrict buckets,
     uint32_t nb,
-    const double *rw_base,
-    const PrepackedCorr *pc,
+    const double *restrict rw_base,
+    const PrepackedCorr *restrict pc,
     size_t gamma_off,
-    const double *ws_cache,
+    const double *restrict ws_cache,
     int scen,
     double cap,
     const double kb[FRTB_MAX_BUCKETS_PER_RC],
     const double seff[FRTB_MAX_BUCKETS_PER_RC],
     const double sb[FRTB_MAX_BUCKETS_PER_RC],
     uint8_t used_alt,
-    double *grad_out
+    double *restrict grad_out
 ) {
     uint32_t total_rf = 0;
     for (uint32_t b = 0; b < nb; b++) total_rf += buckets[b].rf_cnt;

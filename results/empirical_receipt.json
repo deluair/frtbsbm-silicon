@@ -1,5 +1,5 @@
 {
-  "generated_utc": "2026-12-24T16:40:20Z",
+  "generated_utc": "2026-12-25T14:10:15Z",
   "scope_note": "SBM (Delta+Vega+Curvature) + RRAO only; excludes MAR22 DRC and MAR21.58-71 CSR securitisations. Euler attribution covers Delta and Vega only.",
   "market_snapshot": {
     "as_of_date": "2026-12-23",

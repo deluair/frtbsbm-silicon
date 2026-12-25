@@ -566,6 +566,10 @@ class Asm:
     def mov_16b(self, vd: int, vn: int) -> None:
         self.orr_16b(vd, vn, vn)
 
+    def movi_2d_zero(self, vd: int) -> None:
+        # MOVI Vd.2D, #0 (zero-cycle rename zeroing idiom on Apple Silicon): 0x6F00E400 | vd
+        self.emit(0x6F00E400 | _chk_vec(vd))
+
     def eor_16b(self, vd: int, vn: int, vm: int) -> None:
         self.emit(0x6E201C00 | (_chk_vec(vm) << 16) | (_chk_vec(vn) << 5) | _chk_vec(vd))
 

@@ -6,7 +6,7 @@
 
 `dist/frtbsbm_arm64` is a standalone, ad-hoc codesigned **16,688-byte** ARM64 Mach-O binary emitted directly from a pure-Python instruction assembler (`src/frtbsbm/arm64_asm.py`, `scripts/build_arm64.py`) with **zero `libc`/`libm` imports** (`otool -L` empty, `nm -u` empty) and direct Darwin `svc #0x80` syscalls. It computes Basel `MAR21.4`–`MAR21.7` Delta, Vega, and Curvature quadratic forms across all three `MAR21.6` correlation scenarios (Low, Medium, High), automatic `MAR21.4(5)(b)` negative-radical fallback, `MAR21.5` curvature $\psi(\cdot,\cdot)$ sign indicators and per-scenario up/down tie-breaking, `MAR21.99 FAQ2` capped downward CSR curvature risk weights, `MAR23.8` RRAO, and exact Delta+Vega Euler marginal capital attribution (including exact zero intra-bucket derivative on floored $Q_b \le 0$ buckets).
 
-Across **10,000 multi-asset portfolios** on Apple M5 Max (15 interleaved rotating trials, 100% algorithm-matched baselines), `dist/frtbsbm_arm64` completes in **7.026 ms** (**1.00x / 1.001x vs 100%-matched `-O3 -mcpu=native` NEON-C** in a **3.0x smaller** zero-dylib binary, **2.48x faster than matched Scalar-C**, and **1,253.6x faster than Python/NumPy**) at `9.74e-15` maximum relative error.
+Across **10,000 multi-asset portfolios** on Apple M5 Max (15 interleaved rotating trials, 100% algorithm-matched strict-IEEE-754 baselines), `dist/frtbsbm_arm64` completes in **5.506 ms** (**1.00x / 1.0005x vs 100%-matched `-O3 -mcpu=native` NEON-C** in a **3.0x smaller** zero-dylib binary, **3.24x faster than matched Scalar-C**, and **1,659.7x faster than Python/NumPy**) at `9.74e-15` maximum relative error.
 
 ---
 
@@ -38,17 +38,18 @@ Workload: `10,000` portfolios × `5` risk classes (`160` Delta RFs / `24` bucket
 
 | Implementation | Binary Size | Packed FP NEON (Total NEON) | Median Compute (ms) | Min (ms) | Wall (ms) | Throughput (port/s) | Speedup vs Matched NEON-C | Max Rel Err vs Py |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Python / NumPy Reference** (1 run) | — | — | 8,807.55 | — | 8,807.63 | 1,135 | — | 0.00 (ref) |
-| **Matched Scalar-C** (`-O3 -mcpu=native -fno-tree-vectorize -fno-slp-vectorize`) | 34,200 B | 0 (65) | 17.447 | 16.995 | 23.959 | 573,176 | 0.40x | `1.30e-14` |
-| **Matched NEON-C SIMD** (`-O3 -mcpu=native`, `<arm_neon.h>`, same algo) | 50,864 B | 476 (962) | 7.034 | 6.962 | 13.588 | 1,421,658 | 1.00x | `1.30e-14` |
-| **Raw ARM64+NEON** (`dist/frtbsbm_arm64`, 0 dylibs) | **16,688 B** | **623 (1,038)** | **7.026** | **6.982** | **13.558** | **1,423,302** | **1.00x** | `9.74e-15` |
+| **Python / NumPy Reference** (1 run) | — | — | 9,137.78 | — | 9,137.83 | 1,094 | — | 0.00 (ref) |
+| **Matched Scalar-C** (`-O3 -mcpu=native -fno-tree-vectorize -fno-slp-vectorize`) | 34,200 B | 0 (76) | 17.811 | 17.423 | 24.418 | 561,436 | 0.31x | `1.30e-14` |
+| **Matched NEON-C SIMD** (`-O3 -mcpu=native`, `<arm_neon.h>`, same algo) | 50,864 B | 605 (1,164) | 5.508 | 5.463 | 12.302 | 1,815,432 | 1.00x | `9.74e-15` |
+| **Raw ARM64+NEON** (`dist/frtbsbm_arm64`, 0 dylibs) | **16,688 B** | **623 (1,038)** | **5.506** | **5.424** | **12.258** | **1,816,297** | **1.00x** | `9.74e-15` |
 
-- **Controlled speedups:** **`1.00x`** (`1.001x`) vs 100%-matched `-O3 -mcpu=native` NEON-C (matching/edging Apple Clang `-O3` on the exact same 4-portfolio SIMD algorithm in a **3.0x smaller** standalone binary with **0 dylib imports**), **`2.48x`** vs matched Scalar-C, and **`1,253.6x`** vs Python/NumPy.
-- **Note on Scalar-C NEON count:** under the repository's disassembly filter, Scalar-C contains `0` packed FP `.2d` arithmetic instructions and `65` scalar/vector register moves emitted by Clang for `memset`/copies.
+- **Controlled speedups:** **`1.00x`** (`1.0005x`) vs 100%-matched `-O3 -mcpu=native` NEON-C (matching Apple Clang `-O3` on the exact same 4-portfolio SIMD algorithm in a **3.0x smaller** standalone binary with **0 dylib imports**), **`3.24x`** vs matched Scalar-C, and **`1,659.7x`** vs Python/NumPy.
+- **Note on Scalar-C NEON count:** under the repository's disassembly filter, Scalar-C contains `0` packed FP `.2d` arithmetic instructions and `76` scalar/vector register moves emitted by Clang for `memset`/copies.
 - **ARM64 microarchitectural design (`16,688 B` single 16 KiB Mach-O page):**
-  1. **2-row `i`-blocked 3-scenario × 4-portfolio NEON `.2d` upper-triangle kernel:** loads `ws4[j]` once for rows `(i, i+1)` and pins 12 independent FP64 accumulators (`v16, v17, v20..v27, v30, v31`) across all 32 NEON registers to hide Apple Silicon's 4-cycle FP64 FMA latency.
-  2. **4-row × 4-column unrolled NEON `.2d` Euler matvec:** uses 8 independent accumulators (`v16..v23`) and `ldp q` row loads with branchless `fcmgt.2d` + `and.16b` floored-bucket masking (`Q_b <= 0` -> zero intra-bucket derivative).
-  3. **Branchless NEON `.2d` curvature $\psi$ & direction selection:** `fcmlt.2d` + `and.16b` + `bic.16b` for $\psi(x, y)$ and `fcmgt.2d` + `fcmeq.2d` + `bsl.16b` for `MAR21.5(3)(a)(iii)` selection, with zero-branch IEEE-754 `NaN`/`±Inf` propagation via `q - q`.
+  1. **Zero-cycle `movi.2d #0` idiom & 1-branch bottom-tested loops:** eliminates all 91 `eor.16b` non-zeroing register stalls (`0` `eor.16b`, `91` `movi.2d #0`), unchains `rho_tri` address loads, and uses 1-branch bottom-tested hot loops (`subs + b.ne` / `cmp + b.hs`).
+  2. **2-row `i`-blocked 3-scenario × 4-portfolio NEON `.2d` upper-triangle kernel:** loads `ws4[j]` once for rows `(i, i+1)` and pins 12 independent FP64 accumulators (`v16, v17, v20..v27, v30, v31`) across all 32 NEON registers to hide Apple Silicon's 4-cycle FP64 FMA latency.
+  3. **4-row × 4-column unrolled NEON `.2d` Euler matvec:** uses 8 independent accumulators (`v16..v23`) and `ldp q` row loads with branchless `fcmgt.2d` + `and.16b` floored-bucket masking (`Q_b <= 0` -> zero intra-bucket derivative).
+  4. **Branchless NEON `.2d` curvature $\psi$ & direction selection:** `fcmlt.2d` + `and.16b` + `bic.16b` for $\psi(x, y)$ and `fcmgt.2d` + `fcmeq.2d` + `bsl.16b` for `MAR21.5(3)(a)(iii)` selection, with zero-branch IEEE-754 `NaN`/`±Inf` propagation via `q - q`.
 
 ### Empirical US Dealer Bank MAR21 SBM + RRAO Capital (FDIC Q3 2026 + FRED Dec 2026, excl. DRC)
 
@@ -109,8 +110,8 @@ Every binary (`frtbsbm_arm64`, `frtbsbm_c`, `frtbsbm_c_simd`) enforces identical
 
 - **Scope:** Implements the five core trading-book MAR21 SBM risk classes (GIRR, CSR non-securitisation, Equity, Commodity, FX), `MAR21.4(5)(b)` fallback, `MAR21.5` curvature + `MAR21.99 FAQ2` CSR downward cap, `MAR21.6`–`7` correlation scenarios, `MAR23.8` RRAO, and Delta+Vega Euler marginal attribution. Does **not** implement `MAR22` DRC, CSR securitisations (`MAR21.58`–`71`), or IMA (`MAR30`–`33`).
 - **Where we lose:**
-  1. **Single-portfolio CLI latency (`N = 1`):** All three CLI binaries pay process-spawn + file-I/O overhead (`2.10 ms` ARM64, `2.16 ms` NEON-C, `2.15 ms` Scalar-C wall vs `8–12 µs` compute at `N = 1`; `~6.5 ms` spawn + 29.3 MB I/O at `N = 10,000`). Only an **in-process library call** avoids process-spawn and file-I/O overhead.
-  2. **Matched-algorithm throughput ceiling vs Clang `-O3`:** Once NEON-C is given the exact same correlation pre-pack, 4-portfolio batching, cached `WS`, and non-aliasing layout, hand-assembled ARM64+NEON (`7.026 ms`) matches/edges Clang `-O3 -mcpu=native` (`7.034 ms`) by `~1.00x` (`1.001x`) rather than a multi-x margin; the decisive advantages over matched NEON-C are **3.0x smaller binary size** (`16,688 B` vs `50,864 B`), **zero dylib dependencies**, and **deterministic bit-identical builds** independent of host Clang versions.
+  1. **Single-portfolio CLI latency (`N = 1`):** All three CLI binaries pay process-spawn + file-I/O overhead (`1.99 ms` ARM64, `2.07 ms` NEON-C, `2.06 ms` Scalar-C wall vs `6–12 µs` compute at `N = 1`; `~6.8 ms` spawn + 29.3 MB I/O at `N = 10,000`). Only an **in-process library call** avoids process-spawn and file-I/O overhead.
+  2. **Matched-algorithm throughput ceiling vs Clang `-O3`:** Once NEON-C is given the exact same correlation pre-pack, 4-portfolio batching, 2-row/12-accumulator upper-triangle tiling, 4-row Euler unrolling, cached `WS`, and `restrict` qualification, hand-assembled ARM64+NEON (`5.506 ms`) ties Clang `-O3 -mcpu=native` (`5.508 ms`) at `1.0005x` (`1.00x`) rather than a multi-x margin; the decisive advantages over matched NEON-C are **3.0x smaller binary size** (`16,688 B` vs `50,864 B`), **zero dylib dependencies**, and **deterministic bit-identical builds** independent of host Clang versions.
   3. **Highly heterogeneous tiny batches with frequent `MAR21.4(5)(b)`:** When consecutive portfolios alternate binding scenarios or trigger `MAR21.4(5)(b)`, Euler attribution falls back from the 4-portfolio fast path (`fn_euler4_rc`) to the per-lane NEON path (`fn_euler_rc`).
   4. **Multi-core / GPU scaling & platform portability:** Single-threaded Darwin ARM64 Mach-O (`svc #0x80`) by design; multi-core GCD/Metal scales better for `N >= 100,000`, and Linux `aarch64` or `x86_64` requires the portable C or Python solvers.
 
@@ -125,12 +126,25 @@ Every binary (`frtbsbm_arm64`, `frtbsbm_c`, `frtbsbm_c_simd`) enforces identical
 
 ## Pure ARM64+NEON vs. Rust / C (LLVM): Does It Make Sense Here?
 
-> **Empirical Verdict (frtbsbm-silicon):** **No for general production (`1.00×`, statistical tie vs matched NEON-C / LLVM) — Rust / C with explicit NEON intrinsics is the pragmatic choice.** Exact tie (1.001×, 7.026 vs 7.034 ms, 1.42M port/s) vs matched NEON-C; all 1,254× vs Python comes from 4-portfolio NEON batching + pre-packed correlation matrices, which Rust/C matches 1:1. Virtually all of the speedup over scalar C (`2.48×`) and high-level runtimes comes from algorithmic design and 128-bit NEON vectorization — both equally achievable in Rust (`std::arch::aarch64`) or C (`<arm_neon.h>`) with cross-platform portability and compile-time safety. Raw ARM64+NEON's distinct value here is the `16,688 B` zero-libc Mach-O footprint and direct instruction-level auditability.
+> **Empirical Verdict (frtbsbm-silicon):** **No for general production (`1.00×`, exact statistical tie vs matched NEON-C / LLVM) — Rust / C with explicit NEON intrinsics is the pragmatic choice.** Exact tie (`1.0005×`, `5.506` vs `5.508 ms`, `1.82M` port/s) vs symmetrically matched strict-IEEE-754 NEON-C; all `1,660×` vs Python comes from 4-portfolio NEON batching + pre-packed correlation matrices + 12-accumulator tiling, which Rust/C matches 1:1. Virtually all of the speedup over scalar C (`3.24×`) and high-level runtimes comes from algorithmic design and 128-bit NEON vectorization — both equally achievable in Rust (`std::arch::aarch64`) or C (`<arm_neon.h>`) with cross-platform portability and compile-time safety. Raw ARM64+NEON's distinct value here is the `16,688 B` zero-libc Mach-O footprint and direct instruction-level auditability.
 
 | Comparison Dimension | Raw ARM64+NEON (this binary) | Matched NEON-C / LLVM (`-O3 -mcpu=native`) | Scalar-C (`-O3` no-vec) | High-Level Baseline |
 | :--- | :--- | :--- | :--- | :--- |
-| **Primary Workload** (`Basel III FRTB MAR21 SBM + Euler (10,000 Portfolios)`) | **`7.026 ms`** (`1.00×`) | `7.034 ms` (**`1.00×`**) | `17.447 ms` (`2.48×`) | 8,807.55 ms (`1253.6×` vs Python NumPy) |
-| **Binary Footprint & Imports** | **`16,688 B`**, `1,026` NEON/Q ops, **`0` libc/libm imports** | `50,864 B` (`clang`/LLVM; same backend as `rustc`) | ~`34–51 KiB` (`libm`) | Runtime + packages (`100+ MiB`) |
+| **Primary Workload** (`Basel III FRTB MAR21 SBM + Euler (10,000 Portfolios)`) | **`5.506 ms`** (`1.00×`) | `5.508 ms` (**`1.00×`**) | `17.811 ms` (`3.24×`) | 9,137.78 ms (`1,659.7×` vs Python NumPy) |
+| **Binary Footprint & Imports** | **`16,688 B`**, `1,038` NEON/Q ops (`623` packed FP), **`0` libc/libm imports** | `50,864 B` (`clang`/LLVM; same backend as `rustc`) | `34,200 B` (`libm`) | Runtime + packages (`100+ MiB`) |
 | **Portability, Safety & Multi-Core** | macOS Apple Silicon only; manual ABI/register/bounds audit; single-core | Cross-platform (`arm64`/`x86_64`), memory-safe in Rust, trivial `rayon`/`pthread` | Cross-platform; compiler-checked | Cross-platform; rapid prototyping |
+
+### Complete 66/66 Apple M5 Max Census Receipt (Dec 25, 2026)
+
+| Field | Value |
+| :--- | :--- |
+| **Machine & Compiler** | Apple M5 Max (`Darwin 27.3.0`, Apple Clang 21.0.0, `-O3 -mcpu=native`, 15 interleaved rotating `CNTVCT_EL0` trials) |
+| **`arm64_ms`** | `5.506 ms` (`5.5057 ms` median, `5.4236 ms` min; `1,816,297` port/s; `16,688 B`, `0` dylibs) |
+| **`fair_c_ms`** | `5.508 ms` (`5.5083 ms` median, `5.4627 ms` min; `1,815,432` port/s; `50,864 B`) |
+| **`live_ratio`** | **`1.0005×`** (`fair_c_ms / arm64_ms`, exact statistical tie) |
+| **`prior_ratio`** | `1.0012×` (`7.034 ms / 7.026 ms`, prior M5 Max receipt before symmetric handicap fixes) |
+| **`handicap_fixed`** | **Symmetric both sides (`-21.6%` / `1.28×` faster on both):** ARM64 replaced 91 `eor.16b` non-zeroing stalls with `movi.2d #0`, converted 2-branch hot loops to 1-branch bottom-tested loops, and unchained `rho_tri` loads (`7.026 -> 5.506 ms`); C-SIMD added `restrict`, skipped dead `fabs` on standard buckets, and matched 2-row/12-acc upper-triangle + 4-row Euler + 2×4 fallback + branchless curvature (`7.034 -> 5.508 ms`) |
+| **`c_ffast_math_check`** | **PASS — ZERO `-ffast-math` / `-Ofast`** (`clang -O3 -mcpu=native -Wall -Wextra -Werror`, strict IEEE-754; both ARM64 & NEON-C match Python to `9.74e-15` max rel err and `42/42` pytest pass) |
+| **`verdict`** | **TIE (`1.0005×`) — Pragmatic choice is Rust/C + explicit NEON intrinsics; raw ARM64+NEON wins on 3.0× smaller zero-dylib binary (`16,688 B`)** |
 
 *Cross-suite context (66 dual-audited Apple Silicon repos, `n = 62` algorithm-matched NEON-C baselines):* median raw ARM64+NEON vs. matched LLVM NEON-C is **`1.005×`** (IQR `[0.925×, 1.113×]`, geomean `1.025×`; `9` clear wins `>= 1.20×`, `10` modest wins `1.10×–1.19×`, `23` ties `0.95×–1.09×`, `20` LLVM wins `< 0.95×`). Across the program, **85%–95% of the speedup over Python/Stata/SciPy comes from leaving interpreted runtimes, redesigning algorithms, and writing explicit 128-bit NEON vectorization** — all of which Rust or C captures with full portability; pure raw ARM64 machine code pays off selectively in tight register-pressure, bitmask, or branchless sequential microkernels.

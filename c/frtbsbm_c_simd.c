@@ -1,13 +1,16 @@
 /* Fair 100%-Matched NEON-C SIMD baseline for FRTB MAR21 SBM + MAR23 RRAO + Euler.
- * Compiled with: clang -O3 -mcpu=native
+ * Compiled with: clang -O3 -mcpu=native  (strict IEEE-754; ZERO -ffast-math)
  *
  * Implements the EXACT SAME algorithm, layout, and optimizations as dist/frtbsbm_arm64:
  *  1. Symmetric pre-touched correlation scratch + one-shot NEON correlation pre-pack
  *     (pre-scaled row-major rho_scen[3], gamma_scen[3], and upper-triangle triples)
  *  2. 4-portfolio-parallel NEON float64x2_t tiling across Delta, Vega, Curvature & Euler
+ *     with full `restrict` pointer qualification and standard-bucket dead-fabs elimination
  *  3. Cached L1-resident transposed ws4, sb4, and kb4[3] (zero WS recomputation in Euler)
- *  4. Fused 4-portfolio x 3-scenario NEON inter-bucket and branchless NEON curvature psi
- *  5. Homogeneous 4-portfolio 2-row x 2-col NEON Euler fast path + per-lane fallback
+ *  4. 2-row i-blocked 12-accumulator upper-triangle kernel + fused 4x3 NEON inter-bucket
+ *     and branchless NEON curvature psi + MAR21.5(3)(a)(iii) direction selection
+ *  5. Homogeneous 4-portfolio 4-row x 2-col NEON Euler fast path (+ m==1 fast path) &
+ *     2-row x 4-col NEON per-lane fallback for mixed-scenario / MAR21.4(5)(b) batches
  *  6. Exact floored-bucket Euler (kb <= 0 -> d(K_b^2)/dWS = 0) & strict NaN/Inf propagation
  */
 #include <arm_neon.h>
@@ -50,7 +53,22 @@ static inline float64x2_t safe_sqrt_pos_2d(float64x2_t q, float64x2_t vzero) {
     return vsqrtq_f64(vaddq_f64(clamped, nan_if_inf));
 }
 
-static void prepack_correlations_simd(const ParsedInput *pi, uint8_t *corr_buf, PrepackedCorr *pc) {
+static inline void branchless_curv_select_2d(
+    float64x2_t ku, float64x2_t kd, float64x2_t su, float64x2_t sd,
+    float64x2_t nan_sum, uint64x2_t sgt,
+    double *restrict kb_out, double *restrict sb_out
+) {
+    float64x2_t poison = vaddq_f64(vaddq_f64(vsubq_f64(ku, ku), vsubq_f64(kd, kd)), nan_sum);
+    uint64x2_t pick_u = vorrq_u64(vcgtq_f64(ku, kd), vandq_u64(vceqq_f64(ku, kd), sgt));
+    vst1q_f64(kb_out, vaddq_f64(vbslq_f64(pick_u, ku, kd), poison));
+    vst1q_f64(sb_out, vaddq_f64(vbslq_f64(pick_u, su, sd), poison));
+}
+
+static void prepack_correlations_simd(
+    const ParsedInput *restrict pi,
+    uint8_t *restrict corr_buf,
+    PrepackedCorr *restrict pc
+) {
     const FrtbHeader *h = &pi->hdr;
     pc->rho_tot = pi->rho_tot;
     pc->gamma_tot = pi->gamma_tot;
@@ -65,12 +83,13 @@ static void prepack_correlations_simd(const ParsedInput *pi, uint8_t *corr_buf, 
     const float64x2_t v075 = vdupq_n_f64(0.75);
     const float64x2_t v125 = vdupq_n_f64(1.25);
 
-    double *rL = pc->rho_scen;
-    double *rM = rL + pi->rho_tot;
-    double *rH = rM + pi->rho_tot;
+    double *restrict rL = pc->rho_scen;
+    double *restrict rM = rL + pi->rho_tot;
+    double *restrict rH = rM + pi->rho_tot;
+    const double *restrict rho_in = pi->rho_pool;
     size_t i = 0;
     for (; i + 2 <= pi->rho_tot; i += 2) {
-        float64x2_t r = vld1q_f64(pi->rho_pool + i);
+        float64x2_t r = vld1q_f64(rho_in + i);
         float64x2_t rl = vmaxq_f64(vsubq_f64(vmulq_f64(v2, r), v1), vmulq_f64(v075, r));
         float64x2_t rh = vminq_f64(v1, vmulq_f64(v125, r));
         vst1q_f64(rL + i, rl);
@@ -78,19 +97,20 @@ static void prepack_correlations_simd(const ParsedInput *pi, uint8_t *corr_buf, 
         vst1q_f64(rH + i, rh);
     }
     for (; i < pi->rho_tot; i++) {
-        double r = pi->rho_pool[i];
+        double r = rho_in[i];
         double a = 2.0 * r - 1.0, b = 0.75 * r;
         rL[i] = a > b ? a : b;
         rM[i] = r;
         rH[i] = 1.25 * r < 1.0 ? 1.25 * r : 1.0;
     }
 
-    double *gL = pc->gamma_scen;
-    double *gM = gL + pi->gamma_tot;
-    double *gH = gM + pi->gamma_tot;
+    double *restrict gL = pc->gamma_scen;
+    double *restrict gM = gL + pi->gamma_tot;
+    double *restrict gH = gM + pi->gamma_tot;
+    const double *restrict gam_in = pi->gamma_d_pool;
     i = 0;
     for (; i + 2 <= pi->gamma_tot; i += 2) {
-        float64x2_t g = vld1q_f64(pi->gamma_d_pool + i);
+        float64x2_t g = vld1q_f64(gam_in + i);
         float64x2_t gl = vmaxq_f64(vsubq_f64(vmulq_f64(v2, g), v1), vmulq_f64(v075, g));
         float64x2_t gh = vminq_f64(v1, vmulq_f64(v125, g));
         vst1q_f64(gL + i, gl);
@@ -98,7 +118,7 @@ static void prepack_correlations_simd(const ParsedInput *pi, uint8_t *corr_buf, 
         vst1q_f64(gH + i, gh);
     }
     for (; i < pi->gamma_tot; i++) {
-        double g = pi->gamma_d_pool[i];
+        double g = gam_in[i];
         double a = 2.0 * g - 1.0, b = 0.75 * g;
         gL[i] = a > b ? a : b;
         gM[i] = g;
@@ -106,6 +126,7 @@ static void prepack_correlations_simd(const ParsedInput *pi, uint8_t *corr_buf, 
     }
 
     uint32_t total_bkts = h->n_delta_buckets + h->n_vega_buckets + h->n_curv_buckets;
+    double *restrict rho_tri = pc->rho_tri;
     size_t cur = 0;
     for (uint32_t b = 0; b < total_bkts; b++) {
         pc->bkt_tri_off[b] = cur;
@@ -114,26 +135,26 @@ static void prepack_correlations_simd(const ParsedInput *pi, uint8_t *corr_buf, 
         for (uint32_t ii = 0; ii < m; ii++) {
             size_t row = roff + (size_t)ii * m;
             for (uint32_t jj = ii + 1; jj < m; jj++) {
-                pc->rho_tri[cur++] = rL[row + jj];
-                pc->rho_tri[cur++] = rM[row + jj];
-                pc->rho_tri[cur++] = rH[row + jj];
+                rho_tri[cur++] = rL[row + jj];
+                rho_tri[cur++] = rM[row + jj];
+                rho_tri[cur++] = rH[row + jj];
             }
         }
     }
 }
 
 static void eval_dv4_rc_simd(
-    const ParsedInput *pi,
-    const PrepackedCorr *pc,
-    BatchScratch *sc,
+    const ParsedInput *restrict pi,
+    const PrepackedCorr *restrict pc,
+    BatchScratch *restrict sc,
     uint32_t r,
     int is_vega,
     uint32_t rem,
-    const double *lane_ptrs[4],
-    uint8_t *lane_recs[4],
-    uint32_t lane_masks[4],
-    uint32_t *total_alt_hits,
-    int *batch_alt_any
+    const double *restrict lane_ptrs[4],
+    uint8_t *restrict lane_recs[4],
+    uint32_t *restrict lane_masks,
+    uint32_t *restrict total_alt_hits,
+    int *restrict batch_alt_any
 ) {
     const FrtbHeader *h = &pi->hdr;
     const RcDesc *rd = &pi->rc_descs[r];
@@ -142,15 +163,15 @@ static void eval_dv4_rc_simd(
     uint32_t roff = is_vega ? rd->v_roff : rd->d_roff;
     if (nb == 0) return;
 
-    const BucketDesc *buckets = (is_vega ? pi->v_buckets : pi->d_buckets) + boff;
-    const double *rw_base = (is_vega ? pi->vega_rw : pi->delta_rw) + roff;
+    const BucketDesc *restrict buckets = (is_vega ? pi->v_buckets : pi->d_buckets) + boff;
+    const double *restrict rw_base = (is_vega ? pi->vega_rw : pi->delta_rw) + roff;
     size_t gamma_off = is_vega ? (pi->gd_tot + pi->gamma_v_off[r]) : pi->gamma_d_off[r];
     uint32_t bkt_global_base = is_vega ? (h->n_delta_buckets + boff) : boff;
     size_t sens_off = is_vega ? ((size_t)h->total_delta_rf + roff) : (size_t)roff;
 
-    double (*ws4_rc)[4] = (is_vega ? sc->ws4_v : sc->ws4_d) + roff;
-    double (*sb4_rc)[4] = (is_vega ? sc->sb4_v : sc->sb4_d) + boff;
-    double (*kb4_rc)[3][4] = (is_vega ? sc->kb4_v : sc->kb4_d) + boff;
+    double (*restrict ws4_rc)[4] = (is_vega ? sc->ws4_v : sc->ws4_d) + roff;
+    double (*restrict sb4_rc)[4] = (is_vega ? sc->sb4_v : sc->sb4_d) + boff;
+    double (*restrict kb4_rc)[3][4] = (is_vega ? sc->kb4_v : sc->kb4_d) + boff;
 
     const float64x2_t v2 = vdupq_n_f64(2.0);
     const float64x2_t v0z = vdupq_n_f64(0.0);
@@ -159,19 +180,41 @@ static void eval_dv4_rc_simd(
     uint32_t rf_off = 0;
     for (uint32_t bi = 0; bi < nb; bi++) {
         uint32_t m = buckets[bi].rf_cnt;
-        const double *p0 = lane_ptrs[0] + sens_off + rf_off;
-        const double *p1 = lane_ptrs[1] + sens_off + rf_off;
-        const double *p2 = lane_ptrs[2] + sens_off + rf_off;
-        const double *p3 = lane_ptrs[3] + sens_off + rf_off;
-        double (*ws4)[4] = ws4_rc + rf_off;
+        const double *restrict p0 = lane_ptrs[0] + sens_off + rf_off;
+        const double *restrict p1 = lane_ptrs[1] + sens_off + rf_off;
+        const double *restrict p2 = lane_ptrs[2] + sens_off + rf_off;
+        const double *restrict p3 = lane_ptrs[3] + sens_off + rf_off;
+        const double *restrict rwp = rw_base + rf_off;
+        double (*restrict ws4)[4] = ws4_rc + rf_off;
 
         float64x2_t sb01 = v0z, sb23 = v0z;
         float64x2_t diag01 = v0z, diag23 = v0z;
-        float64x2_t abs01 = v0z, abs23 = v0z;
+
+        if (__builtin_expect(buckets[bi].bucket_flags & BUCKET_FLAG_OTHER, 0)) {
+            float64x2_t abs01 = v0z, abs23 = v0z;
+            for (uint32_t k = 0; k < m; k++) {
+                float64x2_t rw = vdupq_n_f64(rwp[k]);
+                float64x2_t a01 = vmulq_f64((float64x2_t){p0[k], p1[k]}, rw);
+                float64x2_t a23 = vmulq_f64((float64x2_t){p2[k], p3[k]}, rw);
+                vst1q_f64(ws4[k] + 0, a01);
+                vst1q_f64(ws4[k] + 2, a23);
+                sb01 = vaddq_f64(sb01, a01);
+                sb23 = vaddq_f64(sb23, a23);
+                abs01 = vaddq_f64(abs01, vabsq_f64(a01));
+                abs23 = vaddq_f64(abs23, vabsq_f64(a23));
+            }
+            vst1q_f64(sb4_rc[bi] + 0, sb01);
+            vst1q_f64(sb4_rc[bi] + 2, sb23);
+            vst1q_f64(kb4_rc[bi][0] + 0, abs01); vst1q_f64(kb4_rc[bi][0] + 2, abs23);
+            vst1q_f64(kb4_rc[bi][1] + 0, abs01); vst1q_f64(kb4_rc[bi][1] + 2, abs23);
+            vst1q_f64(kb4_rc[bi][2] + 0, abs01); vst1q_f64(kb4_rc[bi][2] + 2, abs23);
+            rf_off += m;
+            continue;
+        }
 
         uint32_t k = 0;
         for (; k + 2 <= m; k += 2) {
-            float64x2_t rw = vld1q_f64(rw_base + rf_off + k);
+            float64x2_t rw = vld1q_f64(rwp + k);
             float64x2_t s0 = vld1q_f64(p0 + k);
             float64x2_t s1 = vld1q_f64(p1 + k);
             float64x2_t s2 = vld1q_f64(p2 + k);
@@ -188,11 +231,9 @@ static void eval_dv4_rc_simd(
             sb23 = vaddq_f64(vaddq_f64(sb23, a23), b23);
             diag01 = vfmaq_f64(vfmaq_f64(diag01, a01, a01), b01, b01);
             diag23 = vfmaq_f64(vfmaq_f64(diag23, a23, a23), b23, b23);
-            abs01 = vaddq_f64(vaddq_f64(abs01, vabsq_f64(a01)), vabsq_f64(b01));
-            abs23 = vaddq_f64(vaddq_f64(abs23, vabsq_f64(a23)), vabsq_f64(b23));
         }
         for (; k < m; k++) {
-            float64x2_t rw = vdupq_n_f64(rw_base[rf_off + k]);
+            float64x2_t rw = vdupq_n_f64(rwp[k]);
             float64x2_t a01 = vmulq_f64((float64x2_t){p0[k], p1[k]}, rw);
             float64x2_t a23 = vmulq_f64((float64x2_t){p2[k], p3[k]}, rw);
             vst1q_f64(ws4[k] + 0, a01);
@@ -201,78 +242,73 @@ static void eval_dv4_rc_simd(
             sb23 = vaddq_f64(sb23, a23);
             diag01 = vfmaq_f64(diag01, a01, a01);
             diag23 = vfmaq_f64(diag23, a23, a23);
-            abs01 = vaddq_f64(abs01, vabsq_f64(a01));
-            abs23 = vaddq_f64(abs23, vabsq_f64(a23));
         }
         vst1q_f64(sb4_rc[bi] + 0, sb01);
         vst1q_f64(sb4_rc[bi] + 2, sb23);
 
-        if (buckets[bi].bucket_flags & BUCKET_FLAG_OTHER) {
-            vst1q_f64(kb4_rc[bi][0] + 0, abs01); vst1q_f64(kb4_rc[bi][0] + 2, abs23);
-            vst1q_f64(kb4_rc[bi][1] + 0, abs01); vst1q_f64(kb4_rc[bi][1] + 2, abs23);
-            vst1q_f64(kb4_rc[bi][2] + 0, abs01); vst1q_f64(kb4_rc[bi][2] + 2, abs23);
-        } else if (m == 1U) {
+        if (m == 1U) {
             float64x2_t a01 = vabsq_f64(sb01), a23 = vabsq_f64(sb23);
             vst1q_f64(kb4_rc[bi][0] + 0, a01); vst1q_f64(kb4_rc[bi][0] + 2, a23);
             vst1q_f64(kb4_rc[bi][1] + 0, a01); vst1q_f64(kb4_rc[bi][1] + 2, a23);
             vst1q_f64(kb4_rc[bi][2] + 0, a01); vst1q_f64(kb4_rc[bi][2] + 2, a23);
         } else {
-            const double *tri = pc->rho_tri + pc->bkt_tri_off[bkt_global_base + bi];
-            float64x2_t oL01 = v0z, oL23 = v0z;
-            float64x2_t oM01 = v0z, oM23 = v0z;
-            float64x2_t oH01 = v0z, oH23 = v0z;
+            /* 2-row i-blocked 12-accumulator upper-triangle kernel (matches ARM64) */
+            const double *restrict tri = pc->rho_tri + pc->bkt_tri_off[bkt_global_base + bi];
+            float64x2_t oL01 = v0z, oL23 = v0z, oM01 = v0z, oM23 = v0z, oH01 = v0z, oH23 = v0z;
+            float64x2_t pL01 = v0z, pL23 = v0z, pM01 = v0z, pM23 = v0z, pH01 = v0z, pH23 = v0z;
 
-            for (uint32_t i = 0; i + 1 < m; i++) {
-                float64x2_t wi01 = vld1q_f64(ws4[i] + 0);
-                float64x2_t wi23 = vld1q_f64(ws4[i] + 2);
-                uint32_t j = i + 1;
-                for (; j + 2 <= m; j += 2) {
-                    float64x2_t wj0_01 = vld1q_f64(ws4[j] + 0);
-                    float64x2_t wj0_23 = vld1q_f64(ws4[j] + 2);
-                    float64x2_t r0LM = vld1q_f64(tri);
-                    float64x2_t r0H = vdupq_n_f64(tri[2]);
+            uint32_t i = 0;
+            for (; i + 3 <= m; i += 2) {
+                uint32_t rem_j = m - (i + 2);
+                const double *restrict tri1 = tri + (size_t)(rem_j + 1) * 3;
+                float64x2_t w0_01 = vld1q_f64(ws4[i] + 0);
+                float64x2_t w0_23 = vld1q_f64(ws4[i] + 2);
+                float64x2_t w1_01 = vld1q_f64(ws4[i + 1] + 0);
+                float64x2_t w1_23 = vld1q_f64(ws4[i + 1] + 2);
+                {
+                    float64x2_t rLM = vld1q_f64(tri);
+                    double rH = tri[2];
                     tri += 3;
-                    float64x2_t p0_01 = vmulq_f64(wi01, wj0_01);
-                    float64x2_t p0_23 = vmulq_f64(wi23, wj0_23);
-
-                    float64x2_t wj1_01 = vld1q_f64(ws4[j + 1] + 0);
-                    float64x2_t wj1_23 = vld1q_f64(ws4[j + 1] + 2);
-                    float64x2_t r1LM = vld1q_f64(tri);
-                    float64x2_t r1H = vdupq_n_f64(tri[2]);
-                    tri += 3;
-                    float64x2_t p1_01 = vmulq_f64(wi01, wj1_01);
-                    float64x2_t p1_23 = vmulq_f64(wi23, wj1_23);
-
-                    oL01 = vfmaq_laneq_f64(oL01, p0_01, r0LM, 0);
-                    oL23 = vfmaq_laneq_f64(oL23, p0_23, r0LM, 0);
-                    oM01 = vfmaq_laneq_f64(oM01, p0_01, r0LM, 1);
-                    oM23 = vfmaq_laneq_f64(oM23, p0_23, r0LM, 1);
-                    oH01 = vfmaq_f64(oH01, p0_01, r0H);
-                    oH23 = vfmaq_f64(oH23, p0_23, r0H);
-
-                    oL01 = vfmaq_laneq_f64(oL01, p1_01, r1LM, 0);
-                    oL23 = vfmaq_laneq_f64(oL23, p1_23, r1LM, 0);
-                    oM01 = vfmaq_laneq_f64(oM01, p1_01, r1LM, 1);
-                    oM23 = vfmaq_laneq_f64(oM23, p1_23, r1LM, 1);
-                    oH01 = vfmaq_f64(oH01, p1_01, r1H);
-                    oH23 = vfmaq_f64(oH23, p1_23, r1H);
+                    float64x2_t pr01 = vmulq_f64(w0_01, w1_01);
+                    float64x2_t pr23 = vmulq_f64(w0_23, w1_23);
+                    oL01 = vfmaq_laneq_f64(oL01, pr01, rLM, 0); oL23 = vfmaq_laneq_f64(oL23, pr23, rLM, 0);
+                    oM01 = vfmaq_laneq_f64(oM01, pr01, rLM, 1); oM23 = vfmaq_laneq_f64(oM23, pr23, rLM, 1);
+                    oH01 = vfmaq_n_f64(oH01, pr01, rH);         oH23 = vfmaq_n_f64(oH23, pr23, rH);
                 }
-                if (j < m) {
+                for (uint32_t j = i + 2; j < m; j++) {
                     float64x2_t wj01 = vld1q_f64(ws4[j] + 0);
                     float64x2_t wj23 = vld1q_f64(ws4[j] + 2);
-                    float64x2_t rLM = vld1q_f64(tri);
-                    float64x2_t rH = vdupq_n_f64(tri[2]);
-                    tri += 3;
-                    float64x2_t pr01 = vmulq_f64(wi01, wj01);
-                    float64x2_t pr23 = vmulq_f64(wi23, wj23);
-                    oL01 = vfmaq_laneq_f64(oL01, pr01, rLM, 0);
-                    oL23 = vfmaq_laneq_f64(oL23, pr23, rLM, 0);
-                    oM01 = vfmaq_laneq_f64(oM01, pr01, rLM, 1);
-                    oM23 = vfmaq_laneq_f64(oM23, pr23, rLM, 1);
-                    oH01 = vfmaq_f64(oH01, pr01, rH);
-                    oH23 = vfmaq_f64(oH23, pr23, rH);
+                    float64x2_t r0LM = vld1q_f64(tri);  double r0H = tri[2];  tri += 3;
+                    float64x2_t r1LM = vld1q_f64(tri1); double r1H = tri1[2]; tri1 += 3;
+                    float64x2_t pr0_01 = vmulq_f64(w0_01, wj01);
+                    float64x2_t pr0_23 = vmulq_f64(w0_23, wj23);
+                    float64x2_t pr1_01 = vmulq_f64(w1_01, wj01);
+                    float64x2_t pr1_23 = vmulq_f64(w1_23, wj23);
+                    oL01 = vfmaq_laneq_f64(oL01, pr0_01, r0LM, 0); oL23 = vfmaq_laneq_f64(oL23, pr0_23, r0LM, 0);
+                    oM01 = vfmaq_laneq_f64(oM01, pr0_01, r0LM, 1); oM23 = vfmaq_laneq_f64(oM23, pr0_23, r0LM, 1);
+                    oH01 = vfmaq_n_f64(oH01, pr0_01, r0H);         oH23 = vfmaq_n_f64(oH23, pr0_23, r0H);
+                    pL01 = vfmaq_laneq_f64(pL01, pr1_01, r1LM, 0); pL23 = vfmaq_laneq_f64(pL23, pr1_23, r1LM, 0);
+                    pM01 = vfmaq_laneq_f64(pM01, pr1_01, r1LM, 1); pM23 = vfmaq_laneq_f64(pM23, pr1_23, r1LM, 1);
+                    pH01 = vfmaq_n_f64(pH01, pr1_01, r1H);         pH23 = vfmaq_n_f64(pH23, pr1_23, r1H);
                 }
+                tri = tri1;
             }
+            if (i + 1 < m) {
+                float64x2_t w0_01 = vld1q_f64(ws4[i] + 0);
+                float64x2_t w0_23 = vld1q_f64(ws4[i] + 2);
+                float64x2_t w1_01 = vld1q_f64(ws4[i + 1] + 0);
+                float64x2_t w1_23 = vld1q_f64(ws4[i + 1] + 2);
+                float64x2_t rLM = vld1q_f64(tri);
+                double rH = tri[2];
+                float64x2_t pr01 = vmulq_f64(w0_01, w1_01);
+                float64x2_t pr23 = vmulq_f64(w0_23, w1_23);
+                oL01 = vfmaq_laneq_f64(oL01, pr01, rLM, 0); oL23 = vfmaq_laneq_f64(oL23, pr23, rLM, 0);
+                oM01 = vfmaq_laneq_f64(oM01, pr01, rLM, 1); oM23 = vfmaq_laneq_f64(oM23, pr23, rLM, 1);
+                oH01 = vfmaq_n_f64(oH01, pr01, rH);         oH23 = vfmaq_n_f64(oH23, pr23, rH);
+            }
+            oL01 = vaddq_f64(oL01, pL01); oL23 = vaddq_f64(oL23, pL23);
+            oM01 = vaddq_f64(oM01, pM01); oM23 = vaddq_f64(oM23, pM23);
+            oH01 = vaddq_f64(oH01, pH01); oH23 = vaddq_f64(oH23, pH23);
             vst1q_f64(kb4_rc[bi][0] + 0, safe_sqrt_pos_2d(vfmaq_f64(diag01, oL01, v2), v0z));
             vst1q_f64(kb4_rc[bi][0] + 2, safe_sqrt_pos_2d(vfmaq_f64(diag23, oL23, v2), v0z));
             vst1q_f64(kb4_rc[bi][1] + 0, safe_sqrt_pos_2d(vfmaq_f64(diag01, oM01, v2), v0z));
@@ -294,9 +330,9 @@ static void eval_dv4_rc_simd(
     float64x2_t cM01 = v0z, cM23 = v0z;
     float64x2_t cH01 = v0z, cH23 = v0z;
 
-    const double *gL = pc->gamma_scen + gamma_off;
-    const double *gM = gL + pc->gamma_tot;
-    const double *gH = gM + pc->gamma_tot;
+    const double *restrict gL = pc->gamma_scen + gamma_off;
+    const double *restrict gM = gL + pc->gamma_tot;
+    const double *restrict gH = gM + pc->gamma_tot;
 
     for (uint32_t b = 0; b < nb; b++) {
         float64x2_t k0 = vld1q_f64(kb4_rc[b][0] + 0), k1 = vld1q_f64(kb4_rc[b][0] + 2);
@@ -414,22 +450,22 @@ static void eval_dv4_rc_simd(
 }
 
 static void eval_curv4_rc_simd(
-    const ParsedInput *pi,
-    const PrepackedCorr *pc,
-    BatchScratch *sc,
+    const ParsedInput *restrict pi,
+    const PrepackedCorr *restrict pc,
+    BatchScratch *restrict sc,
     uint32_t r,
     uint32_t rem,
-    const double *lane_ptrs[4],
-    uint8_t *lane_recs[4]
+    const double *restrict lane_ptrs[4],
+    uint8_t *restrict lane_recs[4]
 ) {
     const FrtbHeader *h = &pi->hdr;
     const RcDesc *rd = &pi->rc_descs[r];
     uint32_t nb = rd->c_bcnt;
     if (nb == 0) return;
 
-    const BucketDesc *buckets = pi->c_buckets + rd->c_boff;
-    const double *rw_up = pi->curv_rw + rd->c_roff;
-    const double *rw_dn = pi->curv_rw_dn + rd->c_roff;
+    const BucketDesc *restrict buckets = pi->c_buckets + rd->c_boff;
+    const double *restrict rw_up = pi->curv_rw + rd->c_roff;
+    const double *restrict rw_dn = pi->curv_rw_dn + rd->c_roff;
     size_t gamma_off = pi->gd_tot + pi->gv_tot + pi->gamma_c_off[r];
     uint32_t bkt_global_base = h->n_delta_buckets + h->n_vega_buckets + rd->c_boff;
     size_t c_base = (size_t)h->total_delta_rf + h->total_vega_rf + rd->c_roff;
@@ -480,31 +516,24 @@ static void eval_curv4_rc_simd(
             pd01 = vaddq_f64(pd01, md01); pd23 = vaddq_f64(pd23, md23);
         }
 
-        double sum_u[4], sum_d[4];
-        vst1q_f64(sum_u + 0, su01); vst1q_f64(sum_u + 2, su23);
-        vst1q_f64(sum_d + 0, sd01); vst1q_f64(sum_d + 2, sd23);
+        float64x2_t nan_sum01 = vaddq_f64(vsubq_f64(su01, su01), vsubq_f64(sd01, sd01));
+        float64x2_t nan_sum23 = vaddq_f64(vsubq_f64(su23, su23), vsubq_f64(sd23, sd23));
+        uint64x2_t sgt01 = vcgtq_f64(su01, sd01);
+        uint64x2_t sgt23 = vcgtq_f64(su23, sd23);
 
         if ((buckets[bi].bucket_flags & BUCKET_FLAG_OTHER) || m == 1U) {
-            double pos_u[4], pos_d[4];
-            vst1q_f64(pos_u + 0, pu01); vst1q_f64(pos_u + 2, pu23);
-            vst1q_f64(pos_d + 0, pd01); vst1q_f64(pos_d + 2, pd23);
-            for (uint32_t ln = 0; ln < 4; ln++) {
-                double ksel, ssel;
-                if (!is_finite_f64(pos_u[ln]) || !is_finite_f64(pos_d[ln]) ||
-                    !is_finite_f64(sum_u[ln]) || !is_finite_f64(sum_d[ln])) {
-                    ksel = NAN; ssel = NAN;
-                } else if (pos_u[ln] > pos_d[ln] || (pos_u[ln] == pos_d[ln] && sum_u[ln] > sum_d[ln])) {
-                    ksel = pos_u[ln]; ssel = sum_u[ln];
-                } else {
-                    ksel = pos_d[ln]; ssel = sum_d[ln];
-                }
-                for (int s = 0; s < 3; s++) {
-                    sc->ckb4[s][bi][ln] = ksel;
-                    sc->csb4[s][bi][ln] = ssel;
-                }
+            double ksel[4] __attribute__((aligned(32)));
+            double ssel[4] __attribute__((aligned(32)));
+            branchless_curv_select_2d(pu01, pd01, su01, sd01, nan_sum01, sgt01, ksel + 0, ssel + 0);
+            branchless_curv_select_2d(pu23, pd23, su23, sd23, nan_sum23, sgt23, ksel + 2, ssel + 2);
+            float64x2_t k01 = vld1q_f64(ksel + 0), k23 = vld1q_f64(ksel + 2);
+            float64x2_t s01 = vld1q_f64(ssel + 0), s23 = vld1q_f64(ssel + 2);
+            for (int s = 0; s < 3; s++) {
+                vst1q_f64(sc->ckb4[s][bi] + 0, k01); vst1q_f64(sc->ckb4[s][bi] + 2, k23);
+                vst1q_f64(sc->csb4[s][bi] + 0, s01); vst1q_f64(sc->csb4[s][bi] + 2, s23);
             }
         } else {
-            const double *tri = pc->rho_tri + pc->bkt_tri_off[bkt_global_base + bi];
+            const double *restrict tri = pc->rho_tri + pc->bkt_tri_off[bkt_global_base + bi];
             float64x2_t ouL01 = v0z, ouL23 = v0z, ouM01 = v0z, ouM23 = v0z, ouH01 = v0z, ouH23 = v0z;
             float64x2_t odL01 = v0z, odL23 = v0z, odM01 = v0z, odM23 = v0z, odH01 = v0z, odH23 = v0z;
             for (uint32_t i = 0; i + 1 < m; i++) {
@@ -514,7 +543,7 @@ static void eval_curv4_rc_simd(
                 uint64x2_t mdi01 = vcltzq_f64(di01), mdi23 = vcltzq_f64(di23);
                 for (uint32_t j = i + 1; j < m; j++) {
                     float64x2_t rLM = vld1q_f64(tri);
-                    float64x2_t rH = vdupq_n_f64(tri[2]);
+                    double rH = tri[2];
                     tri += 3;
 
                     float64x2_t uj01 = vld1q_f64(sc->cu4[j] + 0), uj23 = vld1q_f64(sc->cu4[j] + 2);
@@ -524,7 +553,7 @@ static void eval_curv4_rc_simd(
                     float64x2_t pu_23 = vreinterpretq_f64_u64(vbicq_u64(vreinterpretq_u64_f64(vmulq_f64(ui23, uj23)), bnu23));
                     ouL01 = vfmaq_laneq_f64(ouL01, pu_01, rLM, 0); ouL23 = vfmaq_laneq_f64(ouL23, pu_23, rLM, 0);
                     ouM01 = vfmaq_laneq_f64(ouM01, pu_01, rLM, 1); ouM23 = vfmaq_laneq_f64(ouM23, pu_23, rLM, 1);
-                    ouH01 = vfmaq_f64(ouH01, pu_01, rH);           ouH23 = vfmaq_f64(ouH23, pu_23, rH);
+                    ouH01 = vfmaq_n_f64(ouH01, pu_01, rH);         ouH23 = vfmaq_n_f64(ouH23, pu_23, rH);
 
                     float64x2_t dj01 = vld1q_f64(sc->cd4[j] + 0), dj23 = vld1q_f64(sc->cd4[j] + 2);
                     uint64x2_t bnd01 = vandq_u64(mdi01, vcltzq_f64(dj01));
@@ -533,40 +562,39 @@ static void eval_curv4_rc_simd(
                     float64x2_t pd_23 = vreinterpretq_f64_u64(vbicq_u64(vreinterpretq_u64_f64(vmulq_f64(di23, dj23)), bnd23));
                     odL01 = vfmaq_laneq_f64(odL01, pd_01, rLM, 0); odL23 = vfmaq_laneq_f64(odL23, pd_23, rLM, 0);
                     odM01 = vfmaq_laneq_f64(odM01, pd_01, rLM, 1); odM23 = vfmaq_laneq_f64(odM23, pd_23, rLM, 1);
-                    odH01 = vfmaq_f64(odH01, pd_01, rH);           odH23 = vfmaq_f64(odH23, pd_23, rH);
+                    odH01 = vfmaq_n_f64(odH01, pd_01, rH);         odH23 = vfmaq_n_f64(odH23, pd_23, rH);
                 }
             }
-            double ku[3][4], kd[3][4];
-            vst1q_f64(ku[0] + 0, safe_sqrt_pos_2d(vfmaq_f64(du01, ouL01, v2), v0z));
-            vst1q_f64(ku[0] + 2, safe_sqrt_pos_2d(vfmaq_f64(du23, ouL23, v2), v0z));
-            vst1q_f64(ku[1] + 0, safe_sqrt_pos_2d(vfmaq_f64(du01, ouM01, v2), v0z));
-            vst1q_f64(ku[1] + 2, safe_sqrt_pos_2d(vfmaq_f64(du23, ouM23, v2), v0z));
-            vst1q_f64(ku[2] + 0, safe_sqrt_pos_2d(vfmaq_f64(du01, ouH01, v2), v0z));
-            vst1q_f64(ku[2] + 2, safe_sqrt_pos_2d(vfmaq_f64(du23, ouH23, v2), v0z));
-
-            vst1q_f64(kd[0] + 0, safe_sqrt_pos_2d(vfmaq_f64(dd01, odL01, v2), v0z));
-            vst1q_f64(kd[0] + 2, safe_sqrt_pos_2d(vfmaq_f64(dd23, odL23, v2), v0z));
-            vst1q_f64(kd[1] + 0, safe_sqrt_pos_2d(vfmaq_f64(dd01, odM01, v2), v0z));
-            vst1q_f64(kd[1] + 2, safe_sqrt_pos_2d(vfmaq_f64(dd23, odM23, v2), v0z));
-            vst1q_f64(kd[2] + 0, safe_sqrt_pos_2d(vfmaq_f64(dd01, odH01, v2), v0z));
-            vst1q_f64(kd[2] + 2, safe_sqrt_pos_2d(vfmaq_f64(dd23, odH23, v2), v0z));
-
-            for (int s = 0; s < 3; s++) {
-                for (uint32_t ln = 0; ln < 4; ln++) {
-                    double u_val = ku[s][ln], d_val = kd[s][ln];
-                    if (!is_finite_f64(u_val) || !is_finite_f64(d_val) ||
-                        !is_finite_f64(sum_u[ln]) || !is_finite_f64(sum_d[ln])) {
-                        sc->ckb4[s][bi][ln] = NAN;
-                        sc->csb4[s][bi][ln] = NAN;
-                    } else if (u_val > d_val || (u_val == d_val && sum_u[ln] > sum_d[ln])) {
-                        sc->ckb4[s][bi][ln] = u_val;
-                        sc->csb4[s][bi][ln] = sum_u[ln];
-                    } else {
-                        sc->ckb4[s][bi][ln] = d_val;
-                        sc->csb4[s][bi][ln] = sum_d[ln];
-                    }
-                }
-            }
+            branchless_curv_select_2d(
+                safe_sqrt_pos_2d(vfmaq_f64(du01, ouL01, v2), v0z),
+                safe_sqrt_pos_2d(vfmaq_f64(dd01, odL01, v2), v0z),
+                su01, sd01, nan_sum01, sgt01, sc->ckb4[0][bi] + 0, sc->csb4[0][bi] + 0
+            );
+            branchless_curv_select_2d(
+                safe_sqrt_pos_2d(vfmaq_f64(du23, ouL23, v2), v0z),
+                safe_sqrt_pos_2d(vfmaq_f64(dd23, odL23, v2), v0z),
+                su23, sd23, nan_sum23, sgt23, sc->ckb4[0][bi] + 2, sc->csb4[0][bi] + 2
+            );
+            branchless_curv_select_2d(
+                safe_sqrt_pos_2d(vfmaq_f64(du01, ouM01, v2), v0z),
+                safe_sqrt_pos_2d(vfmaq_f64(dd01, odM01, v2), v0z),
+                su01, sd01, nan_sum01, sgt01, sc->ckb4[1][bi] + 0, sc->csb4[1][bi] + 0
+            );
+            branchless_curv_select_2d(
+                safe_sqrt_pos_2d(vfmaq_f64(du23, ouM23, v2), v0z),
+                safe_sqrt_pos_2d(vfmaq_f64(dd23, odM23, v2), v0z),
+                su23, sd23, nan_sum23, sgt23, sc->ckb4[1][bi] + 2, sc->csb4[1][bi] + 2
+            );
+            branchless_curv_select_2d(
+                safe_sqrt_pos_2d(vfmaq_f64(du01, ouH01, v2), v0z),
+                safe_sqrt_pos_2d(vfmaq_f64(dd01, odH01, v2), v0z),
+                su01, sd01, nan_sum01, sgt01, sc->ckb4[2][bi] + 0, sc->csb4[2][bi] + 0
+            );
+            branchless_curv_select_2d(
+                safe_sqrt_pos_2d(vfmaq_f64(du23, ouH23, v2), v0z),
+                safe_sqrt_pos_2d(vfmaq_f64(dd23, odH23, v2), v0z),
+                su23, sd23, nan_sum23, sgt23, sc->ckb4[2][bi] + 2, sc->csb4[2][bi] + 2
+            );
         }
         rf_off += m;
     }
@@ -574,7 +602,7 @@ static void eval_curv4_rc_simd(
     /* Part 2: 4-portfolio-parallel NEON curvature inter-bucket */
     double caps[3][4] __attribute__((aligned(32)));
     for (int s = 0; s < 3; s++) {
-        const double *gs = pc->gamma_scen + (size_t)s * pc->gamma_tot + gamma_off;
+        const double *restrict gs = pc->gamma_scen + (size_t)s * pc->gamma_tot + gamma_off;
         float64x2_t diag01 = v0z, diag23 = v0z;
         float64x2_t cross01 = v0z, cross23 = v0z;
         for (uint32_t b = 0; b < nb; b++) {
@@ -613,18 +641,18 @@ static void eval_curv4_rc_simd(
     }
 }
 
-/* Homogeneous 4-portfolio NEON Euler fast path (matches fn_euler4_rc in ARM64). */
+/* Homogeneous 4-portfolio NEON Euler fast path (4-row unrolled, matches fn_euler4_rc in ARM64). */
 static void eval_euler4_rc_simd(
-    const ParsedInput *pi,
-    const PrepackedCorr *pc,
-    BatchScratch *sc,
+    const ParsedInput *restrict pi,
+    const PrepackedCorr *restrict pc,
+    BatchScratch *restrict sc,
     uint32_t r,
     int is_vega,
     int best_s,
     int has_p0,
-    uint8_t *lane_recs[4],
-    double *euler_p0,
-    double *euler_mean
+    uint8_t *restrict lane_recs[4],
+    double *restrict euler_p0,
+    double *restrict euler_mean
 ) {
     const FrtbHeader *h = &pi->hdr;
     const RcDesc *rd = &pi->rc_descs[r];
@@ -633,17 +661,17 @@ static void eval_euler4_rc_simd(
     uint32_t roff = is_vega ? rd->v_roff : rd->d_roff;
     if (nb == 0) return;
 
-    const BucketDesc *buckets = (is_vega ? pi->v_buckets : pi->d_buckets) + boff;
-    const double *rw_base = (is_vega ? pi->vega_rw : pi->delta_rw) + roff;
+    const BucketDesc *restrict buckets = (is_vega ? pi->v_buckets : pi->d_buckets) + boff;
+    const double *restrict rw_base = (is_vega ? pi->vega_rw : pi->delta_rw) + roff;
     size_t gamma_off = is_vega ? (pi->gd_tot + pi->gamma_v_off[r]) : pi->gamma_d_off[r];
-    const double *gs = pc->gamma_scen + (size_t)best_s * pc->gamma_tot + gamma_off;
-    const double *rs = pc->rho_scen + (size_t)best_s * pc->rho_tot;
+    const double *restrict gs = pc->gamma_scen + (size_t)best_s * pc->gamma_tot + gamma_off;
+    const double *restrict rs = pc->rho_scen + (size_t)best_s * pc->rho_tot;
 
-    double (*ws4_rc)[4] = (is_vega ? sc->ws4_v : sc->ws4_d) + roff;
-    double (*sb4_rc)[4] = (is_vega ? sc->sb4_v : sc->sb4_d) + boff;
-    double (*kb4_rc)[3][4] = (is_vega ? sc->kb4_v : sc->kb4_d) + boff;
-    double *mean_dst = euler_mean + roff;
-    double *p0_dst = euler_p0 + roff;
+    const double (*restrict ws4_rc)[4] = (is_vega ? sc->ws4_v : sc->ws4_d) + roff;
+    const double (*restrict sb4_rc)[4] = (is_vega ? sc->sb4_v : sc->sb4_d) + boff;
+    const double (*restrict kb4_rc)[3][4] = (is_vega ? sc->kb4_v : sc->kb4_d) + boff;
+    double *restrict mean_dst = euler_mean + roff;
+    double *restrict p0_dst = euler_p0 + roff;
 
     size_t cap_off = 64ULL + (is_vega ? (size_t)h->n_rc * 24ULL : 0ULL) + (size_t)r * 24ULL + (size_t)best_s * 8ULL;
     float64x2_t cap01 = {*(const double *)(lane_recs[0] + cap_off), *(const double *)(lane_recs[1] + cap_off)};
@@ -673,7 +701,7 @@ static void eval_euler4_rc_simd(
     uint32_t rf_off = 0;
     for (uint32_t b = 0; b < nb; b++) {
         uint32_t m = buckets[b].rf_cnt;
-        double (*ws4)[4] = ws4_rc + rf_off;
+        const double (*restrict ws4)[4] = ws4_rc + rf_off;
         if (buckets[b].bucket_flags & BUCKET_FLAG_OTHER) {
             float64x2_t kp01 = vmulq_f64(vld1q_f64(kb4_rc[b][best_s] + 0), inv01);
             float64x2_t kp23 = vmulq_f64(vld1q_f64(kb4_rc[b][best_s] + 2), inv23);
@@ -695,11 +723,74 @@ static void eval_euler4_rc_simd(
             /* Exact floored-bucket mask: zero out R*WS for any lane where kb[b] <= 0! */
             uint64x2_t mk01 = vcgtzq_f64(vld1q_f64(kb4_rc[b][best_s] + 0));
             uint64x2_t mk23 = vcgtzq_f64(vld1q_f64(kb4_rc[b][best_s] + 2));
-            const double *rho = rs + buckets[b].rho_off;
+            if (m == 1U) {
+                float64x2_t a01 = vaddq_f64(vreinterpretq_f64_u64(vandq_u64(vreinterpretq_u64_f64(vld1q_f64(ws4[0] + 0)), mk01)), gb01);
+                float64x2_t a23 = vaddq_f64(vreinterpretq_f64_u64(vandq_u64(vreinterpretq_u64_f64(vld1q_f64(ws4[0] + 2)), mk23)), gb23);
+                double rw = rw_base[rf_off];
+                a01 = vmulq_n_f64(vmulq_f64(a01, inv01), rw);
+                a23 = vmulq_n_f64(vmulq_f64(a23, inv23), rw);
+                if (has_p0) p0_dst[rf_off] = vgetq_lane_f64(a01, 0);
+                mean_dst[rf_off] += vaddvq_f64(vaddq_f64(a01, a23));
+                rf_off += 1;
+                continue;
+            }
+            const double *restrict rho = rs + buckets[b].rho_off;
             uint32_t k = 0;
+            for (; k + 4 <= m; k += 4) {
+                const double *restrict r0 = rho + (size_t)k * m;
+                const double *restrict r1 = r0 + m;
+                const double *restrict r2 = r1 + m;
+                const double *restrict r3 = r2 + m;
+                float64x2_t a0_01 = v0z, a0_23 = v0z, a1_01 = v0z, a1_23 = v0z;
+                float64x2_t a2_01 = v0z, a2_23 = v0z, a3_01 = v0z, a3_23 = v0z;
+                uint32_t l = 0;
+                for (; l + 2 <= m; l += 2) {
+                    float64x2_t wl0_01 = vld1q_f64(ws4[l] + 0);
+                    float64x2_t wl0_23 = vld1q_f64(ws4[l] + 2);
+                    float64x2_t wl1_01 = vld1q_f64(ws4[l + 1] + 0);
+                    float64x2_t wl1_23 = vld1q_f64(ws4[l + 1] + 2);
+                    float64x2_t q0 = vld1q_f64(r0 + l), q1 = vld1q_f64(r1 + l);
+                    float64x2_t q2 = vld1q_f64(r2 + l), q3 = vld1q_f64(r3 + l);
+                    a0_01 = vfmaq_laneq_f64(a0_01, wl0_01, q0, 0); a0_23 = vfmaq_laneq_f64(a0_23, wl0_23, q0, 0);
+                    a1_01 = vfmaq_laneq_f64(a1_01, wl0_01, q1, 0); a1_23 = vfmaq_laneq_f64(a1_23, wl0_23, q1, 0);
+                    a2_01 = vfmaq_laneq_f64(a2_01, wl0_01, q2, 0); a2_23 = vfmaq_laneq_f64(a2_23, wl0_23, q2, 0);
+                    a3_01 = vfmaq_laneq_f64(a3_01, wl0_01, q3, 0); a3_23 = vfmaq_laneq_f64(a3_23, wl0_23, q3, 0);
+                    a0_01 = vfmaq_laneq_f64(a0_01, wl1_01, q0, 1); a0_23 = vfmaq_laneq_f64(a0_23, wl1_23, q0, 1);
+                    a1_01 = vfmaq_laneq_f64(a1_01, wl1_01, q1, 1); a1_23 = vfmaq_laneq_f64(a1_23, wl1_23, q1, 1);
+                    a2_01 = vfmaq_laneq_f64(a2_01, wl1_01, q2, 1); a2_23 = vfmaq_laneq_f64(a2_23, wl1_23, q2, 1);
+                    a3_01 = vfmaq_laneq_f64(a3_01, wl1_01, q3, 1); a3_23 = vfmaq_laneq_f64(a3_23, wl1_23, q3, 1);
+                }
+                if (l < m) {
+                    float64x2_t wl01 = vld1q_f64(ws4[l] + 0), wl23 = vld1q_f64(ws4[l] + 2);
+                    a0_01 = vfmaq_n_f64(a0_01, wl01, r0[l]); a0_23 = vfmaq_n_f64(a0_23, wl23, r0[l]);
+                    a1_01 = vfmaq_n_f64(a1_01, wl01, r1[l]); a1_23 = vfmaq_n_f64(a1_23, wl23, r1[l]);
+                    a2_01 = vfmaq_n_f64(a2_01, wl01, r2[l]); a2_23 = vfmaq_n_f64(a2_23, wl23, r2[l]);
+                    a3_01 = vfmaq_n_f64(a3_01, wl01, r3[l]); a3_23 = vfmaq_n_f64(a3_23, wl23, r3[l]);
+                }
+                float64x2_t rw01 = vld1q_f64(rw_base + rf_off + k);
+                float64x2_t rw23 = vld1q_f64(rw_base + rf_off + k + 2);
+                a0_01 = vmulq_laneq_f64(vmulq_f64(vaddq_f64(vreinterpretq_f64_u64(vandq_u64(vreinterpretq_u64_f64(a0_01), mk01)), gb01), inv01), rw01, 0);
+                a0_23 = vmulq_laneq_f64(vmulq_f64(vaddq_f64(vreinterpretq_f64_u64(vandq_u64(vreinterpretq_u64_f64(a0_23), mk23)), gb23), inv23), rw01, 0);
+                a1_01 = vmulq_laneq_f64(vmulq_f64(vaddq_f64(vreinterpretq_f64_u64(vandq_u64(vreinterpretq_u64_f64(a1_01), mk01)), gb01), inv01), rw01, 1);
+                a1_23 = vmulq_laneq_f64(vmulq_f64(vaddq_f64(vreinterpretq_f64_u64(vandq_u64(vreinterpretq_u64_f64(a1_23), mk23)), gb23), inv23), rw01, 1);
+                a2_01 = vmulq_laneq_f64(vmulq_f64(vaddq_f64(vreinterpretq_f64_u64(vandq_u64(vreinterpretq_u64_f64(a2_01), mk01)), gb01), inv01), rw23, 0);
+                a2_23 = vmulq_laneq_f64(vmulq_f64(vaddq_f64(vreinterpretq_f64_u64(vandq_u64(vreinterpretq_u64_f64(a2_23), mk23)), gb23), inv23), rw23, 0);
+                a3_01 = vmulq_laneq_f64(vmulq_f64(vaddq_f64(vreinterpretq_f64_u64(vandq_u64(vreinterpretq_u64_f64(a3_01), mk01)), gb01), inv01), rw23, 1);
+                a3_23 = vmulq_laneq_f64(vmulq_f64(vaddq_f64(vreinterpretq_f64_u64(vandq_u64(vreinterpretq_u64_f64(a3_23), mk23)), gb23), inv23), rw23, 1);
+                if (has_p0) {
+                    p0_dst[rf_off + k] = vgetq_lane_f64(a0_01, 0);
+                    p0_dst[rf_off + k + 1] = vgetq_lane_f64(a1_01, 0);
+                    p0_dst[rf_off + k + 2] = vgetq_lane_f64(a2_01, 0);
+                    p0_dst[rf_off + k + 3] = vgetq_lane_f64(a3_01, 0);
+                }
+                mean_dst[rf_off + k]     += vaddvq_f64(vaddq_f64(a0_01, a0_23));
+                mean_dst[rf_off + k + 1] += vaddvq_f64(vaddq_f64(a1_01, a1_23));
+                mean_dst[rf_off + k + 2] += vaddvq_f64(vaddq_f64(a2_01, a2_23));
+                mean_dst[rf_off + k + 3] += vaddvq_f64(vaddq_f64(a3_01, a3_23));
+            }
             for (; k + 2 <= m; k += 2) {
-                const double *row0 = rho + (size_t)k * m;
-                const double *row1 = row0 + m;
+                const double *restrict row0 = rho + (size_t)k * m;
+                const double *restrict row1 = row0 + m;
                 float64x2_t a0_01 = v0z, a0_23 = v0z;
                 float64x2_t a1_01 = v0z, a1_23 = v0z;
                 uint32_t l = 0;
@@ -745,7 +836,7 @@ static void eval_euler4_rc_simd(
                 mean_dst[rf_off + k + 1] += vaddvq_f64(vaddq_f64(a1_01, a1_23));
             }
             if (k < m) {
-                const double *row0 = rho + (size_t)k * m;
+                const double *restrict row0 = rho + (size_t)k * m;
                 float64x2_t a0_01 = v0z, a0_23 = v0z;
                 for (uint32_t l = 0; l < m; l++) {
                     a0_01 = vfmaq_n_f64(a0_01, vld1q_f64(ws4[l] + 0), row0[l]);
@@ -764,19 +855,19 @@ static void eval_euler4_rc_simd(
     }
 }
 
-/* Per-lane NEON Euler fallback for mixed-scenario, tail (<4), or MAR21.4(5)(b) batches. */
+/* Per-lane NEON Euler fallback (2-row x 4-col unrolled, matches fn_euler_rc in ARM64). */
 static void eval_euler_single_rc_simd(
-    const ParsedInput *pi,
-    const PrepackedCorr *pc,
-    const BatchScratch *sc,
+    const ParsedInput *restrict pi,
+    const PrepackedCorr *restrict pc,
+    const BatchScratch *restrict sc,
     uint32_t ln,
     uint32_t r,
     int is_vega,
     int best_s,
     int is_p0,
     double cap,
-    double *euler_p0,
-    double *euler_mean
+    double *restrict euler_p0,
+    double *restrict euler_mean
 ) {
     if (cap <= 0.0) return;
     const RcDesc *rd = &pi->rc_descs[r];
@@ -785,15 +876,15 @@ static void eval_euler_single_rc_simd(
     uint32_t roff = is_vega ? rd->v_roff : rd->d_roff;
     if (nb == 0) return;
 
-    const BucketDesc *buckets = (is_vega ? pi->v_buckets : pi->d_buckets) + boff;
-    const double *rw_base = (is_vega ? pi->vega_rw : pi->delta_rw) + roff;
+    const BucketDesc *restrict buckets = (is_vega ? pi->v_buckets : pi->d_buckets) + boff;
+    const double *restrict rw_base = (is_vega ? pi->vega_rw : pi->delta_rw) + roff;
     size_t gamma_off = is_vega ? (pi->gd_tot + pi->gamma_v_off[r]) : pi->gamma_d_off[r];
-    const double *gs = pc->gamma_scen + (size_t)best_s * pc->gamma_tot + gamma_off;
-    const double *rs = pc->rho_scen + (size_t)best_s * pc->rho_tot;
+    const double *restrict gs = pc->gamma_scen + (size_t)best_s * pc->gamma_tot + gamma_off;
+    const double *restrict rs = pc->rho_scen + (size_t)best_s * pc->rho_tot;
 
-    const double (*ws4_rc)[4] = (is_vega ? sc->ws4_v : sc->ws4_d) + roff;
-    const double (*sb4_rc)[4] = (is_vega ? sc->sb4_v : sc->sb4_d) + boff;
-    const double (*kb4_rc)[3][4] = (is_vega ? sc->kb4_v : sc->kb4_d) + boff;
+    const double (*restrict ws4_rc)[4] = (is_vega ? sc->ws4_v : sc->ws4_d) + roff;
+    const double (*restrict sb4_rc)[4] = (is_vega ? sc->sb4_v : sc->sb4_d) + boff;
+    const double (*restrict kb4_rc)[3][4] = (is_vega ? sc->kb4_v : sc->kb4_d) + boff;
     uint8_t alt_bits = is_vega ? sc->v_alt[ln][r] : sc->d_alt[ln][r];
     int used_alt = (alt_bits >> best_s) & 1;
 
@@ -817,14 +908,14 @@ static void eval_euler_single_rc_simd(
         gb[b] = acc;
     }
 
-    double *mean_dst = euler_mean + roff;
-    double *p0_dst = euler_p0 + roff;
+    double *restrict mean_dst = euler_mean + roff;
+    double *restrict p0_dst = euler_p0 + roff;
     double inv_cap = 1.0 / cap;
     uint32_t rf_off = 0;
 
     for (uint32_t b = 0; b < nb; b++) {
         uint32_t m = buckets[b].rf_cnt;
-        double ws[FRTB_MAX_RF_PER_BUCKET];
+        double ws[FRTB_MAX_RF_PER_BUCKET] __attribute__((aligned(32)));
         for (uint32_t k = 0; k < m; k++) ws[k] = ws4_rc[rf_off + k][ln];
         double kb_b = kb4_rc[b][best_s][ln];
         double sb_b = sb4_rc[b][ln];
@@ -856,9 +947,40 @@ static void eval_euler_single_rc_simd(
                     scale = (1.0 + sigma * gb[b] / kb_b) * inv_cap;
                     add_gb = 0.0;
                 }
-                const double *rho = rs + buckets[b].rho_off;
-                for (uint32_t k = 0; k < m; k++) {
-                    const double *row = rho + (size_t)k * m;
+                const double *restrict rho = rs + buckets[b].rho_off;
+                uint32_t k = 0;
+                for (; k + 2 <= m; k += 2) {
+                    const double *restrict r0 = rho + (size_t)k * m;
+                    const double *restrict r1 = r0 + m;
+                    float64x2_t a00 = vdupq_n_f64(0.0), a01 = vdupq_n_f64(0.0);
+                    float64x2_t a10 = vdupq_n_f64(0.0), a11 = vdupq_n_f64(0.0);
+                    uint32_t l = 0;
+                    for (; l + 4 <= m; l += 4) {
+                        float64x2_t w0 = vld1q_f64(ws + l), w1 = vld1q_f64(ws + l + 2);
+                        a00 = vfmaq_f64(a00, vld1q_f64(r0 + l), w0);
+                        a01 = vfmaq_f64(a01, vld1q_f64(r0 + l + 2), w1);
+                        a10 = vfmaq_f64(a10, vld1q_f64(r1 + l), w0);
+                        a11 = vfmaq_f64(a11, vld1q_f64(r1 + l + 2), w1);
+                    }
+                    for (; l + 2 <= m; l += 2) {
+                        float64x2_t w0 = vld1q_f64(ws + l);
+                        a00 = vfmaq_f64(a00, vld1q_f64(r0 + l), w0);
+                        a10 = vfmaq_f64(a10, vld1q_f64(r1 + l), w0);
+                    }
+                    double s0 = vaddvq_f64(vaddq_f64(a00, a01));
+                    double s1 = vaddvq_f64(vaddq_f64(a10, a11));
+                    if (l < m) { s0 += r0[l] * ws[l]; s1 += r1[l] * ws[l]; }
+                    double g0 = rw_base[rf_off + k] * (s0 + add_gb) * scale;
+                    double g1 = rw_base[rf_off + k + 1] * (s1 + add_gb) * scale;
+                    mean_dst[rf_off + k] += g0;
+                    mean_dst[rf_off + k + 1] += g1;
+                    if (is_p0) {
+                        p0_dst[rf_off + k] = g0;
+                        p0_dst[rf_off + k + 1] = g1;
+                    }
+                }
+                if (k < m) {
+                    const double *restrict row = rho + (size_t)k * m;
                     float64x2_t vacc = vdupq_n_f64(0.0);
                     uint32_t l = 0;
                     for (; l + 2 <= m; l += 2) {
